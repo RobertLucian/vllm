@@ -104,10 +104,19 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
 
     def _scheduler_manager_kwargs(self, extra_config: dict[str, Any]) -> dict[str, Any]:
         coefficients = extra_config.get("prefill_cost_coefficients")
+        polynomial = extra_config.get("prefill_cost_polynomial")
         return {
             "ram_eviction": str(extra_config.get("ram_eviction", "lru")),
+            # One pair for the whole span (`prefill_cost_coefficients`, the form
+            # the connector shipped first), or one polynomial per KV cache
+            # group (`prefill_cost_polynomial`, "default" plus group indices).
             "prefill_cost_coefficients": (
                 tuple(float(c) for c in coefficients) if coefficients else None
+            ),
+            "prefill_cost_polynomial": (
+                {str(key): [float(c) for c in value] for key, value in polynomial.items()}
+                if polynomial
+                else None
             ),
             "frequency_half_life_s": float(
                 extra_config.get("frequency_half_life_seconds", 600.0)

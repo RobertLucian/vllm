@@ -53,7 +53,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import PrefillCosts
 from vllm.v1.core.hybrid_checkpoint.frontier import FrontierIndex
 from vllm.v1.core.hybrid_checkpoint.units import CheckpointGraph, RecoveryUnit
 from vllm.v1.core.kv_cache_utils import (
@@ -123,7 +123,7 @@ class GreedyDualSizeEviction:
         coordinator: "KVCacheCoordinator",
         graph: CheckpointGraph,
         frontiers: FrontierIndex,
-        cost: PrefillCostModel,
+        cost: PrefillCosts,
         waiting: Callable[[], Iterable["Request"]],
         *,
         leaf_last: bool = False,
@@ -543,9 +543,13 @@ class GreedyDualSizeEviction:
         base = self.units[fallback].num_tokens if fallback is not None else 0
         if unit.num_tokens <= base:
             return 0.0
+        # Recomputing the span costs every cacheable group, not only those the
+        # unit's own state blocks live in: the attention pages over the span
+        # are prefilled again too.
+        groups = self.every
         if self._reloads(unit):
-            return self.cost.reload_seconds(base, unit.num_tokens)
-        return max(0.0, self.cost.seconds(base, unit.num_tokens))
+            return self.cost.reload_seconds(groups, base, unit.num_tokens)
+        return max(0.0, self.cost.seconds(groups, base, unit.num_tokens))
 
     def _reloads(self, unit: RecoveryUnit) -> bool:
         """Whether the pool's lower tier can load `unit` back once it is

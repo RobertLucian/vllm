@@ -40,7 +40,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import costs_from_polynomial
 from vllm.v1.core.hybrid_checkpoint.manager import (
     HybridCheckpointManager,
     check_frontier_checkpoint_config,
@@ -556,9 +556,14 @@ class Scheduler(SchedulerInterface):
             eviction_cost = None
             policy = self.cache_config.prefix_cache_eviction
             if policy in ("gds", "gdsf"):
-                coefficients = self.cache_config.prefill_cost_coefficients
-                assert coefficients is not None
-                eviction_cost = PrefillCostModel(*coefficients)
+                # One pair for the whole span, or one polynomial per group
+                # (`prefill_cost_polynomial`); the configuration guarantees
+                # one is set.
+                eviction_cost = costs_from_polynomial(
+                    self.cache_config.prefill_cost_polynomial,
+                    self.cache_config.prefill_cost_coefficients,
+                )
+                assert eviction_cost is not None
             self.mamba_checkpoints = HybridCheckpointManager(
                 self.kv_cache_manager.coordinator,
                 get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo),

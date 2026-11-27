@@ -14,7 +14,7 @@ from vllm.v1.simple_kv_offload.tiered import (
 )
 
 # Production's fitted coefficients: ~136 s to prefill 120k tokens.
-COST = PrefillCostModel(7.4893e-04, 6.4382e-04)
+COST = PrefillCostModel.from_pair(7.4893e-04, 6.4382e-04)
 
 
 def test_the_pin_timeout_grows_with_the_prefill_a_restore_saves():

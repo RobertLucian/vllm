@@ -356,7 +356,25 @@ class CacheConfig:
     100,000 tokens of context. With a KV connector whose CPU pool can restore
     evicted block-boundary states, `r` is the seconds per token to load one
     back from it; without `r` every evicted state counts as prefilled again.
-    Only the ratios of the coefficients change the order."""
+    Only the ratios of the coefficients change the order. `prefill_cost_polynomial`
+    is the per-group form; give one or the other."""
+    prefill_cost_polynomial: dict[str, list[float]] | None = None
+    """The prefill cost model of "gds" eviction as one polynomial per KV
+    cache group, for a model whose groups do not cost the same per token:
+    prefilling the token at position `p` in group `g` takes `c0 + c1 * p +
+    c2 * p**2` seconds, `c0, c1[, c2]` being that group's coefficients. The
+    entry `"default"` (which is required) is the model of every group not
+    named; a group is named by its index, as a string. A unit's cost is the
+    sum of its groups' models, so a group whose prefill is negligible may be
+    all zeros, and only the ratios of the coefficients change the order.
+
+    These are the polynomial's own coefficients, not the pair's spelling: the
+    pair `(d, e)` is `c0 = d` and `c1 = e / 100000`, so the model the
+    connector ships with, `(7.4893e-04, 6.4382e-04)`, is `[7.4893e-04,
+    6.4382e-09]`. A starting point that sums to that same total is it on the
+    full-attention group, with `[0.0]` on the recurrent ones. There is no
+    fitting in the engine: the flag is the only source, and the prefill-cost
+    gate is what catches a wrong slope."""
     prefix_cache_leaf_last: bool = False
     """With "gds" eviction, evict every inner state before any leaf. A state
     with a deeper cached state on its path (the block-boundary state under a
@@ -555,10 +573,13 @@ class CacheConfig:
                     f'prefix_cache_eviction="{policy}" requires '
                     "mamba_frontier_checkpoint"
                 )
-            if self.prefill_cost_coefficients is None:
+            if (
+                self.prefill_cost_coefficients is None
+                and self.prefill_cost_polynomial is None
+            ):
                 raise ValueError(
                     f'prefix_cache_eviction="{policy}" requires '
-                    "prefill_cost_coefficients"
+                    "prefill_cost_coefficients or prefill_cost_polynomial"
                 )
         elif self.prefix_cache_leaf_last:
             raise ValueError(
@@ -571,6 +592,34 @@ class CacheConfig:
             raise ValueError(
                 "prefix_cache_leaf_idle_seconds requires prefix_cache_leaf_last"
             )
+        if (
+            self.prefill_cost_coefficients is not None
+            or self.prefill_cost_polynomial is not None
+        ):
+            # The cost model is the one validator for both forms (no negative
+            # term, so a deeper unit never costs less than a shallower one; a
+            # reload cost >= 0; at most a quadratic). Imported here because
+            # `vllm.v1.core` is heavy next to the config module.
+            from vllm.v1.core.hybrid_checkpoint.cost import costs_from_polynomial
+
+        if self.prefill_cost_polynomial is not None:
+            try:
+                # Both given is refused here (the two forms are one choice).
+                per_group = costs_from_polynomial(
+                    self.prefill_cost_polynomial, self.prefill_cost_coefficients
+                )
+            except ValueError as invalid:
+                raise ValueError(
+                    f"prefill_cost_polynomial {self.prefill_cost_polynomial} is "
+                    f"invalid: {invalid}"
+                ) from None
+            assert per_group is not None
+            if not any(any(m.coefficients) for m in per_group.models()):
+                # Every group free: the order GDS would produce is arbitrary.
+                raise ValueError(
+                    "prefill_cost_polynomial needs at least one group that "
+                    f"costs something, got {self.prefill_cost_polynomial}"
+                )
         if self.prefill_cost_coefficients is not None:
             coefficients = self.prefill_cost_coefficients
             if len(coefficients) not in (2, 3):
@@ -578,17 +627,20 @@ class CacheConfig:
                     "prefill_cost_coefficients are (d, e) or (d, e, r), "
                     f"got {coefficients}"
                 )
-            per_token, per_token_per_100k = coefficients[:2]
-            if not (per_token > 0 and per_token_per_100k >= 0):
+            if not coefficients[0] > 0:
+                # A total model that costs nothing makes the eviction order
+                # arbitrary. (One *group* of a per-group model may be free.)
                 raise ValueError(
-                    "prefill_cost_coefficients (d, e) need d > 0 and e >= 0, "
+                    "prefill_cost_coefficients (d, e) need d > 0, "
                     f"got {coefficients}"
                 )
-            if len(coefficients) == 3 and not coefficients[2] >= 0:
+
+            try:
+                costs_from_polynomial(None, coefficients)
+            except ValueError as invalid:
                 raise ValueError(
-                    "prefill_cost_coefficients (d, e, r) need r >= 0, "
-                    f"got {coefficients}"
-                )
+                    f"prefill_cost_coefficients {coefficients} are invalid: {invalid}"
+                ) from None
         return self
 
     @field_validator("cache_dtype", mode="after")

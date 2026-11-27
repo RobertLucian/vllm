@@ -8,7 +8,7 @@ which the `lru` arm keeps."""
 import pytest
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel, PrefillCosts
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -73,7 +73,7 @@ class Ram:
         self.time = 0.0
         self.policy = RamGreedyDualSizeFrequency(
             self.pool,
-            cost=PrefillCostModel(1e-3, 1e-3),
+            cost=PrefillCosts(total=PrefillCostModel.from_pair(1e-3, 1e-3)),
             page_group_id=PAGE,
             state_group_ids=list(STATES),
             block_size=BLOCK,

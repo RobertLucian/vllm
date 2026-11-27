@@ -94,6 +94,7 @@ def tiered_cpu_connector(
     ram_eviction: str = "lru",
     ram_state_spacing_blocks: int = 8,
     copy_ahead_blocks: int = 0,
+    prefill_cost_polynomial: dict[str, list[float]] | None = None,
 ) -> KVTransferConfig:
     """The tiered connector: a RAM pool of `num_cpu_blocks` that extends VRAM,
     restoring into the GPU prefix cache before each lookup."""
@@ -105,7 +106,12 @@ def tiered_cpu_connector(
             "num_cpu_blocks": num_cpu_blocks,
             "cpu_bytes_to_use": 1 << 40,
             "ram_eviction": ram_eviction,
-            "prefill_cost_coefficients": [1.862e-5, 3.33e-6],
+            "prefill_cost_coefficients": (
+                None
+                if prefill_cost_polynomial is not None
+                else [1.862e-5, 3.33e-6]
+            ),
+            "prefill_cost_polynomial": prefill_cost_polynomial,
             "ram_state_spacing_blocks": ram_state_spacing_blocks,
             "copy_ahead_blocks": copy_ahead_blocks,
             # This harness models neither DMA time nor production's Mamba

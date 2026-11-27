@@ -27,7 +27,7 @@ import math
 from collections.abc import Callable, Collection, Iterable
 from typing import TYPE_CHECKING, Any
 
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import PrefillCosts
 from vllm.v1.core.hybrid_checkpoint.eviction import GreedyDualSizeEviction
 from vllm.v1.core.hybrid_checkpoint.frontier import FrontierIndex, HitBlocks
 from vllm.v1.core.hybrid_checkpoint.speculative import (
@@ -185,7 +185,7 @@ class HybridCheckpointManager:
         coordinator: "KVCacheCoordinator",
         hash_fn: Callable[[Any], bytes],
         waiting: Callable[[], Iterable["Request"]],
-        eviction_cost: PrefillCostModel | None,
+        eviction_cost: PrefillCosts | None,
         eviction_leaf_last: bool = False,
         eviction_leaf_idle_s: float | None = None,
         eviction_frequency_half_life_s: float | None = None,

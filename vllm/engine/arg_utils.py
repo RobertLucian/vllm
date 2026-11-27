@@ -850,6 +850,9 @@ class EngineArgs:
     prefill_cost_coefficients: tuple[float, ...] | None = (
         CacheConfig.prefill_cost_coefficients
     )
+    prefill_cost_polynomial: dict[str, list[float]] | None = (
+        CacheConfig.prefill_cost_polynomial
+    )
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1497,6 +1500,10 @@ class EngineArgs:
         cache_group.add_argument(
             "--prefill-cost-coefficients",
             **cache_kwargs["prefill_cost_coefficients"],
+        )
+        cache_group.add_argument(
+            "--prefill-cost-polynomial",
+            **cache_kwargs["prefill_cost_polynomial"],
         )
         cache_group.add_argument(
             "--prefix-cache-leaf-last", **cache_kwargs["prefix_cache_leaf_last"]
@@ -2423,6 +2430,7 @@ class EngineArgs:
             mamba_frontier_checkpoint=self.mamba_frontier_checkpoint,
             prefix_cache_eviction=self.prefix_cache_eviction,
             prefill_cost_coefficients=self.prefill_cost_coefficients,
+            prefill_cost_polynomial=self.prefill_cost_polynomial,
             prefix_cache_leaf_last=self.prefix_cache_leaf_last,
             prefix_cache_leaf_idle_seconds=self.prefix_cache_leaf_idle_seconds,
             prefix_cache_frequency_half_life_seconds=(

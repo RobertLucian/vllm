@@ -70,7 +70,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import PrefillCosts
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -329,7 +329,7 @@ class RamGreedyDualSizeFrequency:
         self,
         pool: BlockPool,
         *,
-        cost: PrefillCostModel,
+        cost: PrefillCosts,
         page_group_id: int,
         state_group_ids: list[int],
         block_size: int,
@@ -857,8 +857,10 @@ class RamGreedyDualSizeFrequency:
                 walk.live.append(unlisted)
         walk.reach, walk.shared = reach, shared
         if reach > shared:
-            walk.gain = self.cost.seconds(shared, reach)
-            walk.gain_last = self.cost.seconds(max(previous, shared), reach)
+            walk.gain = self.cost.seconds(self.group_ids, shared, reach)
+            walk.gain_last = self.cost.seconds(
+                self.group_ids, max(previous, shared), reach
+            )
         return walk
 
     def _add_points(
@@ -894,7 +896,7 @@ class RamGreedyDualSizeFrequency:
                     _Point(
                         position,
                         unit,
-                        self.cost.seconds(lower, position),
+                        self.cost.seconds(self.group_ids, lower, position),
                         size,
                         unit in session.rungs,
                         states,

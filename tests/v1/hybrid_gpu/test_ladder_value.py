@@ -97,7 +97,7 @@ def _predicted_drops(
     at only if the segment under it is worth more per block than every one
     above it. Dropped deepest first while the points that can be resumed at
     stay the same."""
-    model = PrefillCostModel(*cost)
+    model = PrefillCostModel.from_pair(*cost)
 
     def resumable(points: list[int]) -> set[int]:
         values = []

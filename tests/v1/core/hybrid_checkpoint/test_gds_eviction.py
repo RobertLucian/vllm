@@ -446,9 +446,11 @@ def test_an_idle_leaf_ranks_as_inner(monkeypatch: pytest.MonkeyPatch):
             {"prefix_cache_eviction": "gds", "mamba_frontier_checkpoint": True},
             "requires prefill_cost_coefficients",
         ),
-        ({"prefill_cost_coefficients": (0.0, 1e-6)}, "need d > 0 and e >= 0"),
-        ({"prefill_cost_coefficients": (1e-5, -1e-6)}, "need d > 0 and e >= 0"),
-        ({"prefill_cost_coefficients": (1e-5, 1e-6, -1e-6)}, "need r >= 0"),
+        # The cost model is the one validator now: what it refuses is what the
+        # configuration refuses, with its own message.
+        ({"prefill_cost_coefficients": (0.0, 1e-6)}, "need d > 0"),
+        ({"prefill_cost_coefficients": (1e-5, -1e-6)}, "c1, c2 >= 0"),
+        ({"prefill_cost_coefficients": (1e-5, 1e-6, -1e-6)}, "reload_per_token"),
         ({"prefill_cost_coefficients": (1e-5,)}, r"are \(d, e\) or \(d, e, r\)"),
         (
             {"prefix_cache_eviction": "gdsf", "prefill_cost_coefficients": COST},

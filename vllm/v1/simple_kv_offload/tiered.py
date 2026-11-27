@@ -44,12 +44,12 @@ import itertools
 import logging
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel
+from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel, costs_from_polynomial
 from vllm.v1.core.hybrid_checkpoint.frontier import _SUFFIX
 from vllm.v1.core.hybrid_checkpoint.keys import frontier_key
 from vllm.v1.core.kv_cache_utils import (
@@ -620,6 +620,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         *args: Any,
         ram_eviction: str = "lru",
         prefill_cost_coefficients: tuple[float, ...] | None = None,
+        prefill_cost_polynomial: Mapping[str, Sequence[float]] | None = None,
         frequency_half_life_s: float = 600.0,
         ram_state_spacing_blocks: int = 0,
         prune_gpu_states: bool = True,
@@ -770,10 +771,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._target_free = max(self._target_free, copy_ahead_blocks)
         self.ram_eviction = ram_eviction
         self.prefill_cost_coefficients = prefill_cost_coefficients
-        self._cost = (
-            PrefillCostModel(*prefill_cost_coefficients[:2])
-            if prefill_cost_coefficients and len(prefill_cost_coefficients) >= 2
-            else None
+        self.prefill_cost_polynomial = prefill_cost_polynomial
+        # Either one pair for the whole span or one polynomial per group. The
+        # whole-span model this connector sizes waits with (`_cost`) is its
+        # groups summed, and needs the group list set up below.
+        self._costs = costs_from_polynomial(
+            prefill_cost_polynomial, prefill_cost_coefficients
         )
         self.frequency_half_life_s = frequency_half_life_s
         groups = self.cpu_kv_cache_config.kv_cache_groups
@@ -783,6 +786,13 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             if isinstance(groups[g].kv_cache_spec, MambaSpec)
         ]
         self._mamba_gid_set = set(self.mamba_gids)
+        # A restore is sized by the prefill of the whole span it saves: the
+        # per-group models summed over the groups a unit spans.
+        self._cost = (
+            self._costs.over(self.prefix_cacheable_group_ids)
+            if self._costs is not None
+            else None
+        )
         # Sliding-window groups, and the blocks a cache hit reads from each
         # before its point (its window): a resume restores them too, at block
         # boundaries only (`_window_pieces`).
@@ -904,14 +914,16 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._resumed_from: dict[str, BlockHash] = {}
         self.ram_policy: RamGreedyDualSizeFrequency | None = None
         if ram_eviction == "gdsf":
-            if not prefill_cost_coefficients or len(prefill_cost_coefficients) < 2:
+            if self._costs is None:
                 raise ValueError(
-                    "ram_eviction='gdsf' needs prefill_cost_coefficients [D, E]"
+                    "ram_eviction='gdsf' needs prefill_cost_coefficients [D, E] "
+                    "or prefill_cost_polynomial"
                 )
-            assert self._cost is not None
             self.ram_policy = RamGreedyDualSizeFrequency(
                 self.cpu_block_pool,
-                cost=self._cost,
+                # Either one model for the whole span or one per group: the
+                # policy sums it over every cacheable group (`group_ids`).
+                cost=self._costs,
                 page_group_id=self.fa_gidx,
                 state_group_ids=[
                     g for g in self.prefix_cacheable_group_ids if g != self.fa_gidx
