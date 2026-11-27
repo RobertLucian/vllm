@@ -234,6 +234,9 @@ class RamGreedyDualSizeFrequency:
         # (`queued`).
         self._queued_requests: list[tuple[BlockHashWithGroupId, ...]] = []
         self._queued: set[BlockHashWithGroupId] = set()
+        # The same, by hash unit: a point a queued request resumes at, which a
+        # cut must stop above (`_walk`).
+        self._queued_units: set[BlockHash] = set()
         self._queued_sessions: set[BlockHash] = set()
         self.heap: list[tuple[float, int, BlockHash]] = []
         self.clock = 0.0
@@ -518,6 +521,7 @@ class RamGreedyDualSizeFrequency:
             listed.update(keys)
         self._queued_requests = own
         self._queued = listed
+        self._queued_units = {get_block_hash(key) for key in listed}
         sessions: set[BlockHash] = set()
         owners = self.owners
         for key in listed:
@@ -658,12 +662,31 @@ class RamGreedyDualSizeFrequency:
                 position < reach and page_on_gpu_only and not position % block_size
             ) or (position == reach and any_on_gpu_only):
                 cut = position
+        # A point a queued or running request resumes at (`hold`, `queued`) is
+        # never cut: the cut stops above the deepest one claimed. Those
+        # requests are the next to read their point, and taking the blocks
+        # under it loses them the resume (w9 lost 693 blocks of live
+        # sessions). This is the exact end and the loop-start prompt tail of a
+        # running turn, and every key a queued one lists.
+        protected = 0
+        for position, unit in session.units:
+            if position <= reach and (
+                unit in self._held or unit in self._queued_units
+            ):
+                # `session.units` is deepest first: the first match is the
+                # deepest point one of them claims.
+                protected = position
+                break
+        # What a cut may free: the units above the deepest point the session
+        # must keep, whole and top-down, so that the prefix it resumes at
+        # stays contiguous.
+        low = max(previous, shared, protected)
         # A block can hold several of the session's keys.
         listed: set[int] = set()
         for position, exclusive, held, ram, _, _ in reversed(units):
             if not exclusive:
                 continue
-            last = previous < position <= reach
+            last = low < position <= reach
             if last:
                 walk.size_last += held
             unlisted = [b for b in ram if b.block_id not in listed]
@@ -678,9 +701,7 @@ class RamGreedyDualSizeFrequency:
         walk.reach, walk.shared = reach, shared
         if reach > shared:
             walk.gain = self.cost.seconds(self.group_ids, shared, reach)
-            walk.gain_last = self.cost.seconds(
-                self.group_ids, max(previous, shared), reach
-            )
+            walk.gain_last = self.cost.seconds(self.group_ids, low, reach)
         return walk
 
     def _score(
@@ -1190,6 +1211,7 @@ class RamGreedyDualSizeFrequency:
         self._held.clear()
         self._queued_requests = []
         self._queued = set()
+        self._queued_units = set()
         self._queued_sessions = set()
         self.heap.clear()
         self.clock = 0.0

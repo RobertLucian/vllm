@@ -519,3 +519,86 @@ def test_the_sessions_a_queued_block_holds_a_key_of_are_ranked_again():
     ram.evict(13)
     assert not ram.held(c) and not has_states(ram, c, 6 * BLOCK)
     assert ram.held(b) == [p * BLOCK for p in range(1, 9)]
+
+
+# --- G2.2 (plan v13): floors, never selected --------------------------
+
+
+def test_a_running_requests_point_is_never_cut():
+    """A running request holds its resume point (`hold`: its exact end, its
+    loop start, the states it kept). A cut stops above the deepest point one
+    claims, so RAM frees the tail past it and never the point: the request
+    resumes where it meant to."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    eighth = dict(a.units)[8 * BLOCK]
+    ram.policy.hold([eighth])
+    ram.evict(16)
+    # A's held point and everything under it stay; only its tail past the
+    # point goes.
+    assert ram.held(a) == [p * BLOCK for p in range(1, 9)]
+    assert not has_states(ram, a, 10 * BLOCK)
+
+
+def test_the_exact_end_a_running_request_holds_keeps_the_whole_tail():
+    """A request holds the point it resumes at, and a refusal is not a
+    licence to take the rest: with its end held, A gives nothing and B goes
+    whole."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    ram.policy.hold([dict(a.units)[10 * BLOCK]])
+    ram.evict(16)
+    assert ram.whole(a)
+    assert not ram.held(b)
+
+
+def test_a_queued_requests_point_is_never_cut():
+    """A queued request lists the keys it resumes from (`queued`): a cut
+    stops above the deepest of them, and what it lists is not a victim at
+    all."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    ram.policy.queued([resuming_at(a, 8 * BLOCK)])
+    ram.evict(16)
+    assert ram.held(a) == [p * BLOCK for p in range(1, 9)]
+    assert not has_states(ram, a, 10 * BLOCK)
+
+
+def test_an_idle_session_still_gives_its_tail():
+    """Nothing holds an idle session's points: it is cut as before, so the
+    floors protect a live request, not a session from being evicted."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    ram.evict(10)
+    for session in (a, b):
+        assert ram.held(session) == [p * BLOCK for p in range(1, 9)]
+
+
+def test_a_cut_leaves_a_contiguous_prefix():
+    """Every cut is top-down and whole: what a session keeps is the blocks
+    from the start up to a point, never a hole in the middle. Losing a hole
+    would take the state under it with the blocks that back it, and the
+    session would re-read from the start anyway."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    ram.policy.hold([dict(a.units)[8 * BLOCK]])
+    for _ in range(4):
+        ram.evict(6)
+        for session in (a, b):
+            positions = [p // BLOCK for p in ram.held(session)]
+            assert positions == list(range(1, len(positions) + 1)), positions
+
+
+def test_a_whole_session_is_just_its_deepest_cut():
+    """An idle session is not a special case: cutting its tail makes the
+    segment under it the tail, so one eviction takes the tail and then the
+    segment below (the crossover), and a session with nothing left to give
+    retires. B, resumed three times, keeps its own whole."""
+    ram = Ram(32)
+    a, b = two_sessions(ram)
+    for _ in range(3):
+        ram.policy.resumed(b.key)
+    ram.evict(16)
+    assert not has_states(ram, a, 10 * BLOCK)
+    assert not has_states(ram, a, 8 * BLOCK)
+    assert ram.whole(b)
