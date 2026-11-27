@@ -49,6 +49,14 @@ left cached):
   rule, read at different depths. Every segment is a candidate, so the
   cutoff is where the next segment's value crosses the cheapest other
   candidate's -- a crossover, not a knob.
+- A chat class: a chat session's blocks stay in the tier for
+  ``chat_resident_s`` after its last turn, so the next turn of a conversation
+  resumes instead of re-reading it, and its frequency keeps decaying, so past
+  the window it competes on value like any other session. The class holds at
+  most ``chat_pool_fraction`` of the tier: under that share nothing is
+  reserved, so agents borrow whatever the chats do not use, and over it the
+  class's oldest turns go first (``_CHAT_OVER_SCORE``), so a chat flood
+  cannot own the tier.
 """
 
 import heapq
@@ -81,9 +89,11 @@ _MAX_LIVE_FREQ = 8.0
 # The weight of the latest gap in a session's average (`arrived`).
 _GAP_WEIGHT = 0.5
 # Score floors: RAM blocks nothing reads go first, then overdue sessions'
-# (`_scored`); live sessions score from 0 up.
+# (`_scored`); live sessions score from 0 up. A chat class over its share of
+# the tier goes between the two, its oldest first.
 _DEAD_SCORE = -2.0
 _OVERDUE_SCORE = -1.0
+_CHAT_OVER_SCORE = -0.5
 # The weight of the latest gap in the average across sessions (`_gap_avg`):
 # about the last twenty.
 _GAP_AVG_WEIGHT = 0.05
@@ -111,6 +121,9 @@ class _Session:
     gap_tool: float = 0.0
     gap_user: float = 0.0
     active: int = 0
+    # A chat: resident in the tier for `chat_resident_s` after each turn, and
+    # capped as a class (`chat_pool_fraction`).
+    chat: bool = False
 
 
 @dataclass(slots=True)
@@ -196,6 +209,8 @@ class RamGreedyDualSizeFrequency:
         on_gpu: Callable[[BlockHashWithGroupId], bool],
         abandon_gap_multiplier: float = 0.0,
         abandon_floor_s: float = 30.0,
+        chat_resident_s: float = 86400.0,
+        chat_pool_fraction: float = 0.15,
         gpu_keeps: Callable[[], Callable[[BlockHashWithGroupId], bool]] | None = None,
         leaving: Callable[[], Iterable[KVCacheBlock]] | None = None,
         dropped: Callable[[list[KVCacheBlock]], None] | None = None,
@@ -214,6 +229,25 @@ class RamGreedyDualSizeFrequency:
         # session (`_overdue`). 0: off, frequency halves every half-life.
         self.abandon_gap_multiplier = abandon_gap_multiplier
         self.abandon_floor_s = abandon_floor_s
+        # A chat's blocks stay in the tier this long after its last turn
+        # (`_scored`): the next turn is close, and the resume is what the
+        # class is for. 0: no residency, chats rank like any session.
+        if chat_resident_s < 0.0:
+            raise ValueError("chat_resident_s must be 0 or more")
+        if not 0.0 <= chat_pool_fraction <= 1.0:
+            raise ValueError("chat_pool_fraction must be in [0, 1]")
+        self.chat_resident_s = chat_resident_s
+        # The share of the RAM tier the chat class may hold. Irrelevant while
+        # none is over it: agents borrow the rest (nothing is reserved). Once
+        # one is over, the class's oldest goes first (`_CHAT_OVER_SCORE`).
+        self.chat_pool_fraction = chat_pool_fraction
+        self._chat_cap = int(chat_pool_fraction * pool.num_gpu_blocks)
+        # What the class holds now, recomputed per eviction (`_chat_usage`),
+        # and whether it was over its cap when the heap was last built: a
+        # crossing changes chat scores (`_CHAT_OVER_SCORE`), so they are
+        # ranked again then.
+        self._chat_blocks = 0
+        self._chat_over = False
         self.on_gpu = on_gpu
         self.gpu_keeps = gpu_keeps
         # Copies of GPU blocks about to leave, which the GPU waits for to drop
@@ -278,10 +312,12 @@ class RamGreedyDualSizeFrequency:
         end: int,
         units: list[tuple[int, BlockHash]],
         parent: BlockHash | None,
+        chat: bool = False,
     ) -> None:
         """A request finished at `end` tokens, owning `units` ((position,
         hash) pairs). `parent`: the session it resumed, which it supersedes
-        and whose frequency it inherits."""
+        and whose frequency it inherits. `chat`: a chat class session, which
+        is resident for `chat_resident_s` and capped with its class."""
         now = self.now()
         session = self.sessions.pop(key, None)
         if session is not None:
@@ -302,6 +338,7 @@ class RamGreedyDualSizeFrequency:
             stamp=self.clock,
             gap_tool=gaps[0],
             gap_user=gaps[1],
+            chat=chat,
         )
         self.sessions[key] = session
         for _, unit in session.units:
@@ -741,6 +778,17 @@ class RamGreedyDualSizeFrequency:
         if not walk.live:
             # Nothing of its own in RAM to give.
             return float("inf"), walk
+        if session.chat:
+            if self._chat_blocks > self._chat_cap:
+                # The class is over its share of the tier: its oldest turns go
+                # first, whatever they are worth, so a chat flood cannot own
+                # the tier. Oldest first means the smallest score.
+                return _CHAT_OVER_SCORE - (now - session.freq_at), walk
+            if now - session.freq_at < self.chat_resident_s:
+                # Resident: the next turn is close and the resume is the
+                # point of the class. It ranks by value once the window is
+                # over, its frequency decayed like anyone else's.
+                return float("inf"), walk
         value = (1.0 + self._freq(session, now)) * walk.gain_last / max(
             1, walk.size_last
         )
@@ -761,6 +809,17 @@ class RamGreedyDualSizeFrequency:
         elif walk.gain > 0.0 and not walk.dead:
             self._unranked.add(session.key)
         return walk
+
+    def _chat_usage(self) -> int:
+        """The RAM blocks the chat class holds: its cap counts these, and
+        nothing is reserved for it, so agents borrow whatever is left over.
+        Walks only chat sessions, once per eviction."""
+        return sum(
+            walk.ram_pages + walk.ram_states
+            for session in self.sessions.values()
+            if session.chat
+            for walk in (self._walk(session),)
+        )
 
     def unranked_blocks(self) -> tuple[int, int]:
         """Live sessions' exclusive RAM blocks no eviction ranks (pages,
@@ -819,6 +878,11 @@ class RamGreedyDualSizeFrequency:
         uncopied (`dropped`): RAM's value order chose it."""
         self._decay()
         self._rescore_overdue(self.now())
+        self._chat_blocks = self._chat_usage()
+        over = self._chat_blocks > self._chat_cap
+        if over != self._chat_over:
+            self._chat_over = over
+            self._rebuild(self.now())
         queue = self.pool.free_block_queue
         victims: list[KVCacheBlock] = []
         seen: set[int] = set()

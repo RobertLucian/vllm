@@ -34,7 +34,13 @@ step writes it, so nothing is held or acknowledged; RAM in host memory
 only),
 ``ram_ladder_blocks`` (default 8: a session keeps a state per doubling
 stretch from this many blocks back from its end, so RAM evicts its tail down
-to a rung, not all of it; 0, off) and ``abandon_gap_multiplier`` /
+to a rung, not all of it; 0, off),
+``chat_resident_s`` (default 86400: a chat session's blocks stay in the tier
+this long after its last turn, so the conversation's next turn resumes
+instead of re-reading; 0, off) and ``chat_pool_fraction`` (default 0.15: the
+share of the RAM tier the chat class may hold, its oldest turns going first
+once it is over it, the rest borrowable by agents) and
+``abandon_gap_multiplier`` /
 ``abandon_floor_seconds`` (default 2.5 / 30: RAM GDSF evicts a session idle
 that many times its turn gap, at least the floor, before any live one; 0,
 off), ``admission`` (default ``legacy``; ``pack``, ``pass``: window T, 2026-11-24,
@@ -124,6 +130,8 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
             "copy_ahead_blocks": int(extra_config.get("copy_ahead_blocks", 0)),
             "restore_chunk_blocks": int(extra_config.get("restore_chunk_blocks", 16)),
             "ram_ladder_blocks": int(extra_config.get("ram_ladder_blocks", 8)),
+            "chat_resident_s": float(extra_config.get("chat_resident_s", 86400.0)),
+            "chat_pool_fraction": float(extra_config.get("chat_pool_fraction", 0.15)),
             "abandon_gap_multiplier": float(
                 extra_config.get("abandon_gap_multiplier", 2.5)
             ),

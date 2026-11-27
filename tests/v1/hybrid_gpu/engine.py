@@ -67,6 +67,10 @@ class EngineSpec:
     # its end (0: none), and how RAM GDSF values its rungs: "fixed" (rungs go
     # only with the tail above them).
     ram_ladder_blocks: int = 8
+    # A chat's blocks stay in RAM this long after its last turn, and the class
+    # may hold this share of the tier (`chat_resident_s`, `chat_pool_fraction`).
+    chat_resident_s: float = 86400.0
+    chat_pool_fraction: float = 0.15
     # RAM GDSF's prefill cost model, seconds per token and per token per 100k
     # of context (`scaled_cost`: production's depth at test lengths).
     prefill_cost: tuple[float, float] = _PREFILL_COST
@@ -210,6 +214,8 @@ class EngineSpec:
                 spill=self.spill,
                 restore_chunk_blocks=self.restore_chunk_blocks,
                 ram_ladder_blocks=self.ram_ladder_blocks,
+                chat_resident_s=self.chat_resident_s,
+                chat_pool_fraction=self.chat_pool_fraction,
                 abandon_gap_multiplier=self.abandon_gap_multiplier,
                 abandon_floor_seconds=self.abandon_floor_s,
                 admission=self.admission,

@@ -64,7 +64,9 @@ class Session:
 
 
 class Ram:
-    def __init__(self, num_blocks: int, policy: str = "gdsf") -> None:
+    def __init__(
+        self, num_blocks: int, policy: str = "gdsf", **chat: float | tuple
+    ) -> None:
         # One more for the null block.
         self.pool = BlockPool(
             num_blocks + 1, enable_caching=True, hash_block_size=BLOCK
@@ -80,6 +82,7 @@ class Ram:
             half_life_s=HALF_LIFE,
             on_gpu=self.gpu.__contains__,
             now=lambda: self.time,
+            **chat,
         )
         if policy == "gdsf":
             self.pool.eviction_policy = self.policy
@@ -93,7 +96,9 @@ class Ram:
         self.pool.free_blocks(blocks)
         self.policy.stored([k for k, _ in keys], [b.block_id for b in blocks])
 
-    def add(self, session: Session, parent: Session | None = None) -> None:
+    def add(
+        self, session: Session, parent: Session | None = None, chat: bool = False
+    ) -> None:
         """`session` finished: RAM holds its own blocks."""
         self.store(session.blocks())
         self.policy.add_session(
@@ -101,6 +106,7 @@ class Ram:
             session.end,
             session.units,
             None if parent is None else parent.key,
+            chat=chat,
         )
 
     def evict(self, num_blocks: int) -> None:
@@ -601,4 +607,59 @@ def test_a_whole_session_is_just_its_deepest_cut():
     ram.evict(16)
     assert not has_states(ram, a, 10 * BLOCK)
     assert not has_states(ram, a, 8 * BLOCK)
+    assert ram.whole(b)
+
+
+# --- G2.3 (plan v13): the chat class -----------------------------------
+
+
+def test_a_chat_is_resident_for_its_window():
+    """A is a chat and would go first on value (older, nobody resumed it).
+    Inside its window it is not a candidate at all: B, an agent, goes
+    instead. Nothing is reserved for the class: B held the tier's blocks
+    right up to the eviction."""
+    ram = Ram(32, chat_pool_fraction=1.0)
+    a, b = two_sessions(ram)
+    ram.policy.sessions[a.key].chat = True
+    ram.evict(16)
+    assert ram.whole(a) and not ram.held(b)
+
+
+def test_a_chat_competes_on_value_once_its_window_is_over():
+    """Past `chat_resident_s` the class ranks like anyone else: A's frequency
+    kept decaying, and B (resumed three times) is worth more, so A goes."""
+    ram = Ram(32, chat_resident_s=100.0, chat_pool_fraction=1.0)
+    a, b = two_sessions(ram)
+    ram.policy.sessions[a.key].chat = True
+    for _ in range(3):
+        ram.policy.resumed(b.key)
+    ram.time += 200.0
+    ram.evict(16)
+    assert not ram.held(a) and ram.whole(b)
+
+
+def test_a_chat_flood_is_capped_oldest_first():
+    """Three chats, all resident and none idle, are over the class's 15% of
+    the tier (8 of 59 blocks): the cap overrides the window, and the oldest
+    chat goes first -- the newest chats hold more of themselves than it does,
+    and the agent B is not touched at all."""
+    ram = Ram(58)
+    c1 = Session("c1", 10 * BLOCK, (10 * BLOCK,))
+    c2 = Session("c2", 10 * BLOCK, (10 * BLOCK,))
+    c3 = Session("c3", 10 * BLOCK, (10 * BLOCK,))
+    b = Session("b", 10 * BLOCK, (10 * BLOCK,))
+    ram.add(c1, chat=True)
+    for _ in range(3):
+        ram.policy.resumed(c1.key)  # the most valuable chat, and the oldest
+    ram.time += 1.0
+    ram.add(c2, chat=True)
+    ram.time += 1.0
+    ram.add(c3, chat=True)
+    ram.add(b)
+    assert ram.policy._chat_usage() > ram.policy._chat_cap
+    # The 7 free blocks, then C1's 13: the cap overrides its window and its
+    # value, and the oldest chat goes before the class's own newer ones.
+    ram.evict(20)
+    assert not ram.held(c1)
+    assert len(ram.held(c2)) > len(ram.held(c1))
     assert ram.whole(b)

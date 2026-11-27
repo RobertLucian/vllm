@@ -612,6 +612,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         copy_ahead_blocks: int = 0,
         restore_chunk_blocks: int = 16,
         ram_ladder_blocks: int = 8,
+        chat_resident_s: float = 86400.0,
+        chat_pool_fraction: float = 0.15,
         abandon_gap_multiplier: float = 2.5,
         abandon_floor_s: float = 30.0,
         admission: str = "legacy",
@@ -906,6 +908,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 gpu_keeps=self._gpu_keeps,
                 abandon_gap_multiplier=abandon_gap_multiplier,
                 abandon_floor_s=abandon_floor_s,
+                chat_resident_s=chat_resident_s,
+                chat_pool_fraction=chat_pool_fraction,
                 leaving=self.leaving_copies,
                 dropped=self.drop_leaving,
             )
@@ -3144,6 +3148,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     _end(request),
                     self._session_units(request, loop_start),
                     parent,
+                    # The priority policy keeps slots for chats (`priority >
+                    # 0`, `--reserved-priority-slots`): they are the class
+                    # RAM keeps resident and caps (`chat_resident_s`,
+                    # `chat_pool_fraction`).
+                    chat=request.priority > 0,
                 )
             self.ram_policy.unhold(self._held_units.pop(request_id, ()))
         return super().request_finished(request, block_ids)
