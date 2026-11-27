@@ -245,6 +245,13 @@ class SimpleCPUOffloadScheduler:
         spill: str = "walk",
     ):
         self.vllm_config = vllm_config
+        # Priority scheduling keeps running slots for the urgent class
+        # (`--reserved-priority-slots`, `priority <= 0`): those are the chats,
+        # and only under that policy is a request's class meaningful (without
+        # it every request has priority 0).
+        self._priority_policy = (
+            self.vllm_config.scheduler_config.policy == "priority"
+        )
         self.kv_cache_config = kv_cache_config
         # When disk mode is active, the offload pool size is disk-based.
         offload_capacity = (
@@ -1105,10 +1112,18 @@ class SimpleCPUOffloadScheduler:
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 
-        # Store tracking (eager mode only). Register the request;
-        # block IDs are accumulated from scheduler_output in
-        # _prepare_eager_store_specs via yield_req_data.
-        if not self._lazy_mode and req_id not in self._reqs_to_store:
+        # Store tracking. Eager mode registers every request; lazy mode only
+        # the chat class, whose blocks are demoted GPU->RAM at the end of its
+        # turn rather than when the GPU comes under pressure (the class is
+        # resident in RAM, so its copy is what the next turn resumes from and
+        # the GPU copy may leave at once).
+        # Block IDs are accumulated from scheduler_output in
+        # _prepare_eager_store_specs via yield_req_data (eager mode); in lazy
+        # mode the finish-time handoff carries them.
+        if (
+            (not self._lazy_mode or self._is_chat(request))
+            and req_id not in self._reqs_to_store
+        ):
             self._reqs_to_store[req_id] = StoreRequestState(
                 request=request,
                 block_ids=tuple([] for _ in range(num_groups)),
@@ -2339,6 +2354,14 @@ class SimpleCPUOffloadScheduler:
         if state.load_event is None:
             return 0
         return len(state.transfer_meta.gpu_block_ids)
+
+    def _is_chat(self, request: "Request") -> bool:
+        """Whether `request` is a chat: the urgent class of priority scheduling
+        (`priority <= 0`, the one `--reserved-priority-slots` keeps slots for),
+        which is also the class RAM keeps resident and demotes eagerly
+        (`chat_resident_s`). Without that policy every request has priority 0
+        and nothing is a chat: there is no class to tell apart."""
+        return self._priority_policy and request.priority <= 0
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.

@@ -3148,11 +3148,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     _end(request),
                     self._session_units(request, loop_start),
                     parent,
-                    # The priority policy keeps slots for chats (`priority >
-                    # 0`, `--reserved-priority-slots`): they are the class
-                    # RAM keeps resident and caps (`chat_resident_s`,
-                    # `chat_pool_fraction`).
-                    chat=request.priority > 0,
+                    # Chats are priority scheduling's urgent class
+                    # (`--reserved-priority-slots`): the class RAM keeps
+                    # resident and caps (`chat_resident_s`,
+                    # `chat_pool_fraction`) and demotes eagerly.
+                    chat=self._is_chat(request),
                 )
             self.ram_policy.unhold(self._held_units.pop(request_id, ()))
         return super().request_finished(request, block_ids)
