@@ -96,6 +96,9 @@ class TieredMetricName:
     RESTORE_PEAKS = "vllm:tiered_kv_restore_peaks"
     TIER_BLOCKS = "vllm:tiered_kv_tier_blocks"
     DUPLICATE_BLOCKS = "vllm:tiered_kv_duplicate_blocks"
+    # Distinct keys a tier holds, and RAM blocks holding a key twice.
+    DISTINCT_BLOCKS = "vllm:tiered_kv_distinct_blocks"
+    DUPLICATE_RAM_BLOCKS = "vllm:tiered_kv_duplicate_ram_blocks"
     RAM_UNRANKED_BLOCKS = "vllm:tiered_kv_ram_unranked_blocks"
     LADDER = "vllm:tiered_kv_ladder_total"
     RESUMES_BY_POINT = "vllm:tiered_kv_resumes_by_point_total"
@@ -571,6 +574,25 @@ class TieredCPUOffloadPromMetrics(SimpleCPUOffloadPromMetrics):
                 _MetricType.GAUGE,
                 "RAM blocks the GPU caches too, pages and states.",
                 ["kind"],
+            ),
+            (
+                TieredMetricName.DISTINCT_BLOCKS,
+                _MetricType.GAUGE,
+                (
+                    "Distinct block keys the tier holds: one prefill counted "
+                    "once, however many blocks carry it. The extending tier's "
+                    "advantage is this number against the GPU's."
+                ),
+                ["tier"],
+            ),
+            (
+                TieredMetricName.DUPLICATE_RAM_BLOCKS,
+                _MetricType.GAUGE,
+                (
+                    "RAM blocks holding a key another RAM block holds. Not "
+                    "capacity: the same prefill stored twice."
+                ),
+                [],
             ),
             (
                 TieredMetricName.RAM_UNRANKED_BLOCKS,

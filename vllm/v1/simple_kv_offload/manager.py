@@ -1756,6 +1756,19 @@ class SimpleCPUOffloadScheduler:
                     break
                 primary_block_hash = gpu_block.block_hash
                 assert primary_block_hash is not None
+                if (
+                    self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+                        primary_block_hash
+                    )
+                    is not None
+                ):
+                    # RAM holds this key already: a second RAM block for it is
+                    # a margin, not capacity (`_uncopied` skips these on the
+                    # lazy path, and `duplicate_ram_blocks` counts any that
+                    # get through). Advance the cursor as the other skips do:
+                    # there is nothing left to store for this block.
+                    advanced_per_group[g] += 1
+                    continue
                 gpu_block_ids.append(gpu_block_id)
                 advanced_per_group[g] += 1
                 if block_meta is not None:

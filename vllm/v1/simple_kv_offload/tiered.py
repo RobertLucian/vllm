@@ -720,6 +720,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         # eviction ranks (pages, states), and when each was counted.
         self.tier_blocks: dict[tuple[str, str], int] = {}
         self.duplicate_blocks: dict[str, int] = {}
+        # Distinct keys each tier holds, and RAM blocks holding a key another
+        # RAM block holds (not capacity: the same prefill twice in RAM).
+        self.distinct_blocks: dict[str, int] = {"gpu": 0, "ram": 0}
+        self.duplicate_ram_blocks = 0
         self.unranked_ram_blocks = (0, 0)
         self._tier_blocks_at = self._unranked_at = -float("inf")
         # RAM blocks a restore loads at a time when the GPU lacks room for
@@ -2183,22 +2187,19 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         def held(tier: str) -> dict[str, int]:
             return {k: counts[tier, k] for k in TIER_BLOCK_KINDS if counts[tier, k]}
 
-        cached = {
-            tier: sum(n for (t, k), n in counts.items() if t == tier and k != "free")
-            for tier in ("gpu", "ram")
-        }
         pages, states = self.unranked_ram_blocks
+        distinct = self.distinct_blocks
         logger.info(
-            "Tiered KV tiers: GPU %s; RAM %s; distinct %d blocks (GPU %d + RAM "
-            "%d - %d in both: %s); RAM no eviction ranks %d pages, %d states; "
-            "ladder %s",
+            "Tiered KV tiers: GPU %s; RAM %s; distinct %d blocks (GPU %d, RAM "
+            "%d, %d of RAM's in both, %d RAM blocks hold a key twice); RAM no "
+            "eviction ranks %d pages, %d states; ladder %s",
             held("gpu"),
             held("ram"),
-            cached["gpu"] + cached["ram"] - sum(duplicates.values()),
-            cached["gpu"],
-            cached["ram"],
+            distinct["gpu"] + distinct["ram"],
+            distinct["gpu"],
+            distinct["ram"],
             sum(duplicates.values()),
-            duplicates,
+            self.duplicate_ram_blocks,
             pages,
             states,
             dict(ladder.most_common()) or "{}",
@@ -3810,6 +3811,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         caches too (`duplicate_blocks`), pages and states."""
         counts = {(t, k): 0 for t in ("gpu", "ram") for k in TIER_BLOCK_KINDS}
         duplicates = {"page": 0, "state": 0}
+        distinct: dict[str, set[BlockHash]] = {"gpu": set(), "ram": set()}
+        ram_keys: Counter[BlockHash] = Counter()
         gpu = self._gpu_block_pool
         checkpoints = self._checkpoints
         gpu_frontiers = {} if checkpoints is None else checkpoints.frontiers.entries
@@ -3853,6 +3856,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     else:
                         kind = self._state_role(units, num_tokens, roles)
                 counts[tier, kind] += 1
+                if block.block_hash is not None:
+                    # The tier's own keys: what its blocks are worth, one
+                    # prefill counted once however many blocks hold it.
+                    distinct[tier].add(block.block_hash)
+                    if tier == "ram":
+                        ram_keys[block.block_hash] += 1
                 if (
                     tier == "ram"
                     and block.block_hash is not None
@@ -3863,6 +3872,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     group = get_group_id(block.block_hash)
                     duplicates["state" if group in mamba else "page"] += 1
         self.tier_blocks, self.duplicate_blocks = counts, duplicates
+        self.distinct_blocks = {t: len(keys) for t, keys in distinct.items()}
+        # A second RAM block holding a key is a copy RAM does not need: the
+        # duplicate is a margin, not unique capacity (`_uncopied` and
+        # `_select_eager_blocks_to_store` both skip a key RAM holds).
+        self.duplicate_ram_blocks = sum(n - 1 for n in ram_keys.values() if n > 1)
 
     def _state_role(
         self,
@@ -4036,6 +4050,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             stats.set_gauge(TieredMetricName.TIER_BLOCKS, count, labels)
         for kind, count in self.duplicate_blocks.items():
             stats.set_gauge(TieredMetricName.DUPLICATE_BLOCKS, count, (kind,))
+        for tier, count in self.distinct_blocks.items():
+            stats.set_gauge(TieredMetricName.DISTINCT_BLOCKS, count, (tier,))
+        stats.set_gauge(
+            TieredMetricName.DUPLICATE_RAM_BLOCKS, self.duplicate_ram_blocks
+        )
         for kind, count in zip(("page", "state"), self.unranked_ram_blocks):
             stats.set_gauge(TieredMetricName.RAM_UNRANKED_BLOCKS, count, (kind,))
         return stats

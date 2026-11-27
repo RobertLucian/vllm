@@ -326,6 +326,15 @@ class Probe:
         tier._tier_contents()
         return dict(tier.tier_blocks), dict(tier.duplicate_blocks)
 
+    def distinct_blocks(self) -> tuple[dict[str, int], int]:
+        """The distinct keys each tier holds, and RAM blocks holding a key
+        twice (the connector's `vllm:tiered_kv_distinct_blocks` and
+        `..._duplicate_ram_blocks`), counted now."""
+        tier = self.tier
+        assert tier is not None
+        tier._tier_contents()
+        return dict(tier.distinct_blocks), tier.duplicate_ram_blocks
+
     def internal_id(self, request_id: str) -> str:
         """The scheduler's id of the live request added as `request_id`: the
         engine appends a random suffix (`InputProcessor`)."""
