@@ -4,7 +4,7 @@ import bisect
 import itertools
 import os
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
@@ -92,6 +92,21 @@ logger = init_logger(__name__)
 
 # Debugging: log long prompts that resume well short of their end.
 _DEBUG_RESIDENCY = os.environ.get("VLLM_SIMPLE_CPU_DEBUG") == "1"
+
+# How many waiting requests one pass may be stepped over for the loop's own stop
+# rules (`deferred_step`, `aligned_chunk_zero`, a held allocation) instead of
+# ending the pass there, so the requests behind a refused head are still looked
+# at. A refused head keeps its place (skipped requests are prepended in order)
+# and is retried next pass with a fresh budget, which is also why the two
+# geometry rules need no fairness bound: a head whose chunk does not fit this
+# pass's remaining token budget cannot use it anyway.
+#
+# A held allocation is the one case where stepping past can starve the head:
+# what it waits for is room another request could take. There, after
+# `_STEP_PAST_STARVE_PASSES` passes in which the waiting head was refused and
+# stayed the head, a pass steps over nobody, so the head gets it to itself.
+_STEP_PAST_BUDGET = 16
+_STEP_PAST_STARVE_PASSES = 8
 
 
 class Scheduler(SchedulerInterface):
@@ -272,6 +287,12 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        # Waiting-loop step-pasts, cumulative by reason, and the passes in which
+        # the waiting head was refused and stayed the head (`step_past`).
+        self.step_pasts: Counter[str] = Counter()
+        self.step_past_left_behind: Counter[str] = Counter()
+        self._step_pasts_published: dict[str, int] = {}
+        self._head_starve_passes = 0
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1324,6 +1345,34 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            # Bounded step-past of the waiting loop's own stop rules. See
+            # `_STEP_PAST_BUDGET`: the two geometry rules step over freely,
+            # a held allocation only while the head is not starving.
+            step_past_left = _STEP_PAST_BUDGET
+            head_at_start = self._waiting_head_id()
+
+            def step_past(reason: str, holds_room: bool = False) -> bool:
+                """Whether the loop goes on past `request` (the head) instead
+                of ending, and counts it (`reason`, `_STEP_PAST_REASONS`).
+
+                Never past an urgent request: a chat keeps its turn. Past a
+                request that waits on room another could take (`holds_room`),
+                only while the head has not been refused `_STEP_PAST_STARVE_PASSES`
+                passes in a row. When no step-past is allowed, the requests still
+                queued behind the refused head are counted as left behind.
+                """
+                nonlocal step_past_left
+                behind = max(0, len(request_queue) - 1)
+                if step_past_left <= 0 or urgent:
+                    self.step_past_left_behind[reason] += behind
+                    return False
+                if holds_room and self._head_starve_passes >= _STEP_PAST_STARVE_PASSES:
+                    self.step_past_left_behind[reason] += behind
+                    return False
+                step_past_left -= 1
+                self.step_pasts[reason] += 1
+                return True
+
             num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
@@ -1644,6 +1693,9 @@ class Scheduler(SchedulerInterface):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     self.kv_cache_manager.note_refused(request, "deferred_step")
+                    if step_past("deferred_step"):
+                        skip_request(request_queue)
+                        continue
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
@@ -1734,9 +1786,12 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.note_refused(
                                 request, "aligned_chunk_zero"
                             )
-                            if capped:
-                                # Its chunk does not fit the cap; an urgent
-                                # request in another queue may still.
+                            if capped or step_past("aligned_chunk_zero"):
+                                # Its chunk does not fit the cap, or does not fit
+                                # this pass's remaining budget: an urgent request
+                                # in another queue, or one that does fit, may
+                                # still. The head keeps its place and is refused
+                                # first, with a fresh budget, next pass.
                                 skip_request(request_queue)
                                 continue
                             break
@@ -1869,6 +1924,12 @@ class Scheduler(SchedulerInterface):
                         # The spill guard holds this request's new blocks, or
                         # they are claimed for an earlier request: the requests
                         # after it may still be admitted.
+                        skip_request(request_queue)
+                        continue
+                    if step_past("held_allocation", holds_room=True):
+                        # The guard holds the head's new blocks and the connector
+                        # does not object to passing it: the requests behind it
+                        # may still be admitted, while the head is not starving.
                         skip_request(request_queue)
                         continue
                     break
@@ -2036,6 +2097,15 @@ class Scheduler(SchedulerInterface):
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+
+            # The waiting head was refused this pass and kept its place: count
+            # the passes for the step-past fairness bound
+            # (`_STEP_PAST_STARVE_PASSES`). Any other outcome clears it.
+            head_now = self._waiting_head_id()
+            if head_now is not None and head_now == head_at_start:
+                self._head_starve_passes += 1
+            else:
+                self._head_starve_passes = 0
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -3630,6 +3700,10 @@ class Scheduler(SchedulerInterface):
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
 
+    def _waiting_head_id(self) -> str | None:
+        """The id of the request at the head of the waiting queue, if any."""
+        return self.waiting.peek_request().request_id if len(self.waiting) else None
+
     def _skips_held_allocation(
         self, request: Request, loop: str, num_behind: int, may_skip: bool
     ) -> bool:
@@ -3850,7 +3924,20 @@ class Scheduler(SchedulerInterface):
         )
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
+        step_pasts: dict[str, int] = {}
+        for reason, total in self.step_pasts.items():
+            delta = total - self._step_pasts_published.get(reason, 0)
+            if delta:
+                step_pasts[reason] = int(delta)
+                self._step_pasts_published[reason] = total
+        for reason, total in self.step_past_left_behind.items():
+            key = f"left:{reason}"
+            delta = total - self._step_pasts_published.get(key, 0)
+            if delta:
+                step_pasts[key] = int(delta)
+                self._step_pasts_published[key] = total
         return SchedulerStats(
+            num_step_pasts_by_reason=step_pasts,
             num_running_reqs=num_running,
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,

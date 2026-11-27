@@ -223,6 +223,14 @@ KV_FETCH_STAGES = (
     KV_FETCH_COMPLETED_WAITING,
 )
 
+# The waiting loop's own stop rules whose refusal may be stepped over and, with
+# the `left:` prefix, the requests left behind by the pass's step-past budget or
+# by the head-starvation bound (`SchedulerStats.num_step_pasts_by_reason`).
+STEP_PAST_REASONS = ("deferred_step", "aligned_chunk_zero", "held_allocation")
+STEP_PAST_METRIC_REASONS = STEP_PAST_REASONS + tuple(
+    f"left:{reason}" for reason in STEP_PAST_REASONS
+)
+
 
 @dataclass
 class SchedulerStats:
@@ -235,6 +243,12 @@ class SchedulerStats:
     num_skipped_waiting_reqs: int = 0
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
+
+    # Waiting requests one pass looked past instead of ending there, by reason;
+    # `left:<reason>` counts the requests still queued behind a refused head
+    # when the pass's step-past budget or the head-starvation bound stopped it
+    # (`STEP_PAST_REASONS`).
+    num_step_pasts_by_reason: dict[str, int] = field(default_factory=dict)
 
     # These are used for internal DP load-balancing.
     step_counter: int = 0

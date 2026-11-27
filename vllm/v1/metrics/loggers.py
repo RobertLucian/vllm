@@ -28,6 +28,7 @@ from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
+    STEP_PAST_METRIC_REASONS,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
@@ -664,6 +665,27 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     counter_watermark_requests, per_engine_labelvalues_with_status
                 )
 
+        # Waiting requests one pass looked past instead of ending there, by
+        # reason (`left:<reason>`: left behind by the pass's step-past budget or
+        # by the head-starvation bound).
+        counter_step_pasts = self._counter_cls(
+            name="vllm:step_pasts_total",
+            documentation=(
+                "Waiting requests a scheduling pass looked past instead of "
+                "ending there, by reason."
+            ),
+            labelnames=labelnames + ["reason"],
+        )
+        self.counter_step_pasts: dict[str, dict[int, Counter]] = {}
+        for reason in STEP_PAST_METRIC_REASONS:
+            per_engine_labelvalues_with_reason = {
+                idx: labelvalues + [reason]
+                for idx, labelvalues in per_engine_labelvalues.items()
+            }
+            self.counter_step_pasts[reason] = create_metric_per_engine(
+                counter_step_pasts, per_engine_labelvalues_with_reason
+            )
+
         counter_prefix_cache_queries = self._counter_cls(
             name="vllm:prefix_cache_queries",
             documentation=(
@@ -1183,6 +1205,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 gauges[engine_idx].set(
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
                 )
+            for reason, counters in self.counter_step_pasts.items():
+                delta = scheduler_stats.num_step_pasts_by_reason.get(reason, 0)
+                if delta:
+                    counters[engine_idx].inc(delta)
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
 
             self.counter_prefix_cache_queries[engine_idx].inc(
