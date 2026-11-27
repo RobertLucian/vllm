@@ -37,7 +37,7 @@ def scaled_cost(tokens: int) -> tuple[float, float]:
     deep costs what one 150k deep does in production (~150k-token sessions,
     against the tests' few thousand), relative to the per-token term: what
     makes a session's far segments cheaper per block than its near ones
-    there (RAM GDSF's cut order, `ram_ladder_ranking`)."""
+    there (RAM GDSF's cut order)."""
     d, e = _PREFILL_COST
     return d, e * 150_000 / max(1, tokens)
 
@@ -65,11 +65,8 @@ class EngineSpec:
     restore_chunk_blocks: int = 16
     # A session's checkpoint ladder: its first rung this many blocks back from
     # its end (0: none), and how RAM GDSF values its rungs: "fixed" (rungs go
-    # only with the tail above them), "safe" (those no cut could stop at go
-    # at once, the others by the seconds their segment saves) or "expected"
-    # (by what losing one adds to the expected recompute).
+    # only with the tail above them).
     ram_ladder_blocks: int = 8
-    ram_ladder_ranking: Literal["fixed", "safe", "expected"] = "fixed"
     # RAM GDSF's prefill cost model, seconds per token and per token per 100k
     # of context (`scaled_cost`: production's depth at test lengths).
     prefill_cost: tuple[float, float] = _PREFILL_COST
@@ -213,7 +210,6 @@ class EngineSpec:
                 spill=self.spill,
                 restore_chunk_blocks=self.restore_chunk_blocks,
                 ram_ladder_blocks=self.ram_ladder_blocks,
-                ram_ladder_ranking=self.ram_ladder_ranking,
                 abandon_gap_multiplier=self.abandon_gap_multiplier,
                 abandon_floor_seconds=self.abandon_floor_s,
                 admission=self.admission,

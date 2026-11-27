@@ -72,7 +72,6 @@ from vllm.v1.simple_kv_offload.metadata import (
 from vllm.v1.simple_kv_offload.metrics import SimpleCPUOffloadStats, TieredMetricName
 
 from vllm.v1.simple_kv_offload.ram_policy import (
-    LADDER_RANKINGS,
     RamEvictionStats,
     RamGreedyDualSizeFrequency,
 )
@@ -145,26 +144,12 @@ TIER_BLOCK_KINDS = (
 )
 _TIER_BLOCKS_EVERY_S = 5.0
 _UNRANKED_EVERY_S = 30.0
-# Ladder points by why they went or what they did (`_unkeep_point`,
-# `_note_ladder_outcome`): dropped (no cut could stop there, or by value),
-# RAM blocks the ranked drops freed, and of those the copies stored since
-# the last two evictions (copied only to be dropped); resumes at a ladder
-# point and the tokens it saved over the point below; resumes below a
-# dropped one, by why it went, and the tokens between.
+# Ladder points by what they did (`_note_ladder_outcome`): resumes at a
+# ladder point and the tokens it saved over the point below.
 LADDER_EVENTS = (
-    "dropped_safe",
-    "dropped_ranked",
-    "dropped_ranked_blocks",
-    "dropped_fresh_blocks",
     "payoff_resumes",
     "payoff_tokens",
-    "regret_safe_resumes",
-    "regret_safe_tokens",
-    "regret_ranked_resumes",
-    "regret_ranked_tokens",
 )
-# Sessions whose dropped ladder points are remembered (`_dropped_rungs`).
-_MAX_DROPPED_SESSIONS = 4096
 _HEAD_PASS_S = 5.0
 # Steps between lookups of what a queued request resumes from
 # (`observe_queue`): a running request may compute a deeper point it can
@@ -627,7 +612,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         copy_ahead_blocks: int = 0,
         restore_chunk_blocks: int = 16,
         ram_ladder_blocks: int = 8,
-        ram_ladder_ranking: str = "fixed",
         abandon_gap_multiplier: float = 2.5,
         abandon_floor_s: float = 30.0,
         admission: str = "legacy",
@@ -644,11 +628,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             raise ValueError("restore_chunk_blocks must be 0 (off) or more")
         if ram_ladder_blocks < 0:
             raise ValueError("ram_ladder_blocks must be 0 (off) or more")
-        if ram_ladder_ranking not in LADDER_RANKINGS:
-            raise ValueError(
-                f"ram_ladder_ranking must be one of {LADDER_RANKINGS}, "
-                f"got {ram_ladder_ranking!r}"
-            )
         if admission not in ADMISSION_MODES:
             raise ValueError(
                 f"admission must be one of {ADMISSION_MODES}, got {admission!r}"
@@ -723,23 +702,16 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._summary_held_allocations = 0
         self._spill_ns_snapshot = (0, 0)
         # A session's checkpoint ladder (`_ladder`): its first rung this many
-        # blocks back from its end, each further one twice as far. Its rungs
-        # by session (state -> position) while their states may go on their
-        # own (`ram_ladder_ranking`, RAM GDSF only); the positions of those
-        # that went and why, carried to the session's later turns; ladder
-        # events (`LADDER_EVENTS`).
+        # blocks back from its end, each further one twice as far, by session
+        # (state -> position); ladder events (`LADDER_EVENTS`).
         self._ladder_blocks = ram_ladder_blocks
         self._rungs_by: dict[BlockHash, dict[BlockHash, int]] = {}
-        self._dropped_rungs: OrderedDict[BlockHash, list[tuple[int, str]]] = (
-            OrderedDict()
-        )
         self.ladder_events: Counter[str] = Counter()
         self._ladder_events_snapshot: Counter[str] = Counter()
         # Resumes by the kind of point they landed on and the tier
         # (`RESUME_POINT_KINDS`).
         self.resume_points: Counter[tuple[str, str]] = Counter()
         self._resume_points_snapshot: Counter[tuple[str, str]] = Counter()
-        self._ladder_p_snapshot: Counter[tuple[str, str]] = Counter()
         self._summary_ladder: Counter[str] = Counter()
         # What each tier holds by kind (`_tier_contents`): (tier, kind) ->
         # blocks, RAM blocks the GPU caches too by kind, RAM blocks no
@@ -936,8 +908,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 abandon_floor_s=abandon_floor_s,
                 leaving=self.leaving_copies,
                 dropped=self.drop_leaving,
-                ladder_ranking=ram_ladder_ranking,
-                may_drop_point=self._may_drop_point,
             )
             self.cpu_block_pool.eviction_policy = self.ram_policy
             # The policy ranks RAM; a GPU eviction does not refresh it.
@@ -1862,7 +1832,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         count), and stays live until it finishes
         (`RamGreedyDualSizeFrequency.arrived`). Gaps are kept with
         abandonment off too: they also time a session's expected return
-        (`ram_ladder_ranking`)."""
+        (`_patience`)."""
         policy = self.ram_policy
         request_id = request.request_id
         if policy is None:
@@ -2866,9 +2836,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
     ) -> SimpleCPUOffloadMetadata:
         self._advance_chunked()
         meta = super().build_connector_meta(scheduler_output)
-        # After the walk's RAM evictions, before the prunes: the GPU prunes a
-        # dropped ladder point in this step.
-        self._drain_dropped_points()
         self._report_losses()
         self._apply_prunes()
         self._expire_pins()
@@ -3177,7 +3144,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     _end(request),
                     self._session_units(request, loop_start),
                     parent,
-                    rungs=self._rungs_by.get(key),
                 )
             self.ram_policy.unhold(self._held_units.pop(request_id, ()))
         return super().request_finished(request, block_ids)
@@ -3217,8 +3183,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             if k and k * per_block <= len(hashes):
                 points[hashes[k * per_block - 1]] = None
         ladder = self._ladder(request, end)
-        # The rungs that are not also near-end points: their states may go on
-        # their own (`_may_drop_point`).
+        # The rungs that are not also near-end points.
         self._rungs_by[key] = {s: p for s, p in ladder.items() if s not in points}
         points.update(dict.fromkeys(ladder))
         # Counted before any are released, so the points they share stay.
@@ -3228,12 +3193,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         if previous is not None:
             self._release_points(previous[1])
         if parent is not None and parent != key:
-            # The rungs its parent lost stay lost: its turns resume below.
-            lost = self._dropped_rungs.pop(parent, None)
-            if lost:
-                self._dropped_rungs[key] = [d for d in lost if d[0] < end]
-                while len(self._dropped_rungs) > _MAX_DROPPED_SESSIONS:
-                    self._dropped_rungs.popitem(last=False)
             self._release_resume_points(parent)
         while len(self._kept_by) > _MAX_SEEN_ENDS:
             self._release_resume_points(next(iter(self._kept_by)))
@@ -3359,82 +3318,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             for group_id in self.mamba_gids
         )
 
-    def _may_drop_point(self, session: BlockHash, state: BlockHash) -> bool:
-        """Whether a ladder point of `session` may go on its own
-        (`ram_ladder_ranking`): a rung only it keeps (no running request
-        holds it either), no point several continuations share, nobody
-        queued resumes at, no spaced state, none loading, and no block of it
-        under another key (an exact-end state at a boundary)."""
-        if state not in self._rungs_by.get(session, ()):
-            return False
-        if self._kept[state] != 1 or state in self._queued_states:
-            return False
-        if self._shared(state):
-            return False
-        for pool in (self._gpu_block_pool, self.cpu_block_pool):
-            if pool is None:
-                continue
-            cached = pool.cached_block_hash_to_block
-            for group_id in self.mamba_gids:
-                grouped = make_block_hash_with_group_id(state, group_id)
-                for block in cached.get_all_blocks(grouped):
-                    num_tokens = block.block_hash_num_tokens
-                    if (
-                        pool.cached_block_hashes_by_block.get(block.block_id)
-                        or (num_tokens is not None and self._spaced(num_tokens))
-                        or (
-                            pool is self.cpu_block_pool
-                            and block.block_id in self._loading_cpu
-                        )
-                    ):
-                        return False
-        return True
-
-    def _unkeep_point(self, session: BlockHash, state: BlockHash, why: str) -> None:
-        """A ladder point of `session` goes (`why`: "safe", no cut could stop
-        there, or "ranked", by value): its states leave RAM (a ranked one's
-        are RAM's victims already) and the GPU, and neither keeps it again."""
-        rungs = self._rungs_by.get(session)
-        if rungs is None or state not in rungs:
-            return
-        position = rungs.pop(state)
-        kept = self._kept_by.get(session)
-        if kept is None or state not in kept[1]:
-            return
-        self._kept_by[session] = (kept[0], tuple(p for p in kept[1] if p != state))
-        lost = self._dropped_rungs.setdefault(session, [])
-        lost.append((position, why))
-        self._dropped_rungs.move_to_end(session)
-        while len(self._dropped_rungs) > _MAX_DROPPED_SESSIONS:
-            self._dropped_rungs.popitem(last=False)
-        self.ladder_events[f"dropped_{why}"] += 1
-        self._release_points((state,), only_on_gpu=True)
-        logger.log(
-            self._restore_log_level,
-            "Tiered KV ladder point dropped (%s): session %s at %d tokens",
-            why,
-            bytes(session)[:6].hex(),
-            position,
-        )
-
-    def _drain_dropped_points(self) -> None:
-        """Drop the ladder points RAM's policy chose since the last step, from
-        both tiers, and rank their sessions again."""
-        policy = self.ram_policy
-        if policy is None:
-            return
-        dropped = policy.take_dropped_points()
-        if not dropped:
-            return
-        for session, state, why in dropped:
-            self._unkeep_point(session, state, why)
-        policy.repush(session for session, _, _ in dropped)
-
     def _note_ladder_outcome(self, session: BlockHash, point: int, seen: int) -> None:
         """A request resumed `session` at `point` tokens: at a rung of its
-        ladder (what the rung saved over the one below), or below a rung that
-        went, short of the `seen` end it continues (what the drop cost, at
-        most: the rung might not have stayed either)."""
+        ladder (what the rung saved over the one below)."""
         events = self.ladder_events
         positions = self._rungs_by.get(session, {}).values()
         if point in positions:
@@ -3442,11 +3328,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             events["payoff_tokens"] += point - max(
                 (p for p in positions if p < point), default=0
             )
-        lost = [d for d in self._dropped_rungs.get(session, ()) if point < d[0] <= seen]
-        if lost:
-            position, why = max(lost)
-            events[f"regret_{why}_resumes"] += 1
-            events[f"regret_{why}_tokens"] += position - point
 
     def _drop_ram_state(self, state: BlockHash) -> None:
         """RAM drops the block-boundary state `state` no live session resumes
@@ -3636,7 +3517,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._kept.clear()
         self._kept_by.clear()
         self._rungs_by.clear()
-        self._dropped_rungs.clear()
         self._held_points.clear()
         self._held_units.clear()
         self._superseded.clear()
@@ -4108,7 +3988,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             for kind, field_name in (
                 ("orphan", "orphans"),
                 ("session", "session_blocks"),
-                ("rung", "rung_blocks"),
                 ("dead", "dead"),
                 ("duplicate", "duplicates"),
                 ("queued", "queued"),
@@ -4119,19 +3998,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     stats.increase_counter(
                         TieredMetricName.RAM_EVICTIONS, delta, (kind,)
                     )
-            for event, field_name in (
-                ("dropped_ranked_blocks", "rung_blocks"),
-                ("dropped_fresh_blocks", "rung_fresh"),
-            ):
-                delta = getattr(current, field_name) - getattr(previous, field_name)
-                if delta > 0:
-                    stats.increase_counter(TieredMetricName.LADDER, delta, (event,))
             self._ram_evictions_snapshot = replace(current, counts={})
-            for labels, count in policy.ladder_p.items():
-                delta = count - self._ladder_p_snapshot[labels]
-                if delta > 0:
-                    stats.increase_counter(TieredMetricName.LADDER_P, delta, labels)
-            self._ladder_p_snapshot = Counter(policy.ladder_p)
         for event, count in self.ladder_events.items():
             delta = count - self._ladder_events_snapshot[event]
             if delta > 0:

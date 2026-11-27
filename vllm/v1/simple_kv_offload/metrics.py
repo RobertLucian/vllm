@@ -98,7 +98,6 @@ class TieredMetricName:
     DUPLICATE_BLOCKS = "vllm:tiered_kv_duplicate_blocks"
     RAM_UNRANKED_BLOCKS = "vllm:tiered_kv_ram_unranked_blocks"
     LADDER = "vllm:tiered_kv_ladder_total"
-    LADDER_P = "vllm:tiered_kv_ladder_p_total"
     RESUMES_BY_POINT = "vllm:tiered_kv_resumes_by_point_total"
     UNCOPIED_EVICTIONS = "vllm:tiered_kv_uncopied_evictions_total"
 
@@ -586,22 +585,11 @@ class TieredCPUOffloadPromMetrics(SimpleCPUOffloadPromMetrics):
                 TieredMetricName.LADDER,
                 _MetricType.COUNTER,
                 (
-                    "Checkpoint-ladder points, by event: dropped because no "
-                    "cut could stop there or by value (and the RAM blocks that "
-                    "freed, copies just made among them); resumes at a rung "
-                    "and the tokens it saved; resumes below a dropped rung and "
-                    "the tokens between."
+                    "Checkpoint-ladder points, by event: resumes at a rung and "
+                    "the tokens it saved over the point below, and rungs whose "
+                    "states were dropped with the tail above them."
                 ),
                 ["event"],
-            ),
-            (
-                TieredMetricName.LADDER_P,
-                _MetricType.COUNTER,
-                (
-                    "Sessions' estimated chance of losing their tail before "
-                    "their next turn, by tenth, against what happened."
-                ),
-                ["bucket", "outcome"],
             ),
             (
                 TieredMetricName.RESUMES_BY_POINT,

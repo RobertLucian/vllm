@@ -34,11 +34,7 @@ step writes it, so nothing is held or acknowledged; RAM in host memory
 only),
 ``ram_ladder_blocks`` (default 8: a session keeps a state per doubling
 stretch from this many blocks back from its end, so RAM evicts its tail down
-to a rung, not all of it; 0, off), ``ram_ladder_ranking`` (default ``fixed``:
-rungs go only with the tail above them; with ``gdsf``, ``safe``: a rung no
-cut could stop at goes at once and the others are ranked with the pages per
-state block; ``expected``: by what losing one adds to the session's expected
-recompute) and ``abandon_gap_multiplier`` /
+to a rung, not all of it; 0, off) and ``abandon_gap_multiplier`` /
 ``abandon_floor_seconds`` (default 2.5 / 30: RAM GDSF evicts a session idle
 that many times its turn gap, at least the floor, before any live one; 0,
 off), ``admission`` (default ``legacy``; ``pack``, ``pass``: window T, 2026-11-24,
@@ -128,7 +124,6 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
             "copy_ahead_blocks": int(extra_config.get("copy_ahead_blocks", 0)),
             "restore_chunk_blocks": int(extra_config.get("restore_chunk_blocks", 16)),
             "ram_ladder_blocks": int(extra_config.get("ram_ladder_blocks", 8)),
-            "ram_ladder_ranking": str(extra_config.get("ram_ladder_ranking", "fixed")),
             "abandon_gap_multiplier": float(
                 extra_config.get("abandon_gap_multiplier", 2.5)
             ),
