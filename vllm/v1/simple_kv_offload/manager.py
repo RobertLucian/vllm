@@ -73,6 +73,10 @@ logger = init_logger(__name__)
 # copy landing before the spill guard lets them evict blocks the CPU pool
 # does not hold (a backstop: a stall is found sooner, `_update_holding`).
 _MAX_SHORTFALL_STORE_BLOCKS = 256
+# The demoter's default outstanding-byte budget: this share of the host tier,
+# and never fewer blocks than the floor.
+_OUTSTANDING_TIER_FRACTION = 8
+_OUTSTANDING_MIN_BLOCKS = 64
 _MAX_SPILL_WAIT_S = 10.0
 # Walks in a row that store nothing, with nothing in flight, before the guard
 # counts a stall: one such walk can follow a copy that landed this step.
@@ -243,6 +247,7 @@ class SimpleCPUOffloadScheduler:
         num_cpu_blocks: int | None = None,
         aligned_num_cpu_blocks: int | None = None,
         spill: str = "walk",
+        max_outstanding_store_bytes: int = 0,
     ):
         self.vllm_config = vllm_config
         # Priority scheduling keeps running slots for the urgent class
@@ -327,6 +332,22 @@ class SimpleCPUOffloadScheduler:
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
+        # What one block costs to copy, from the host tier's own capacity.
+        # The pool's own count, not the requested one: `num_cpu_blocks` may
+        # be derived (or come from the workers' alignment) after this point.
+        self._block_bytes = max(
+            1, offload_capacity // max(1, self.cpu_block_pool.num_gpu_blocks)
+        )
+        # The demoter's outstanding-byte budget: how much of the GPU->RAM copy
+        # it may have in flight at once (`_prepare_lazy_store_specs`). 0: a
+        # share of the host tier, and never fewer blocks than the floor (a small
+        # tier would otherwise be throttled to a block a walk). The copy rides
+        # the pass path's PCIe, and a walk that issues more than this holds
+        # allocations for as long as the copies take.
+        self._outstanding_bytes = max_outstanding_store_bytes or max(
+            _OUTSTANDING_MIN_BLOCKS * self._block_bytes,
+            offload_capacity // _OUTSTANDING_TIER_FRACTION,
+        )
         # GPU block pool reference - bound after scheduler builds kv_cache_manager
         self._gpu_block_pool: BlockPool | None = None
 
@@ -1358,6 +1379,14 @@ class SimpleCPUOffloadScheduler:
         )
         self._copy_ahead = 0
 
+        # The demoter's outstanding-byte budget: what the copies already in
+        # flight cost, plus what this walk adds, stays under it (`_target_free`
+        # is the watermark the walk is aimed at; this is how much of the copy
+        # road it may be using to get there).
+        budget_blocks = max(
+            0, self._outstanding_bytes - in_flight * self._block_bytes
+        ) // self._block_bytes
+
         policy = gpu_pool.eviction_policy
         order: Iterable[KVCacheBlock] = (
             policy.peek_eviction_order(2 * (self._target_free + shortfall) + 16)
@@ -1371,6 +1400,10 @@ class SimpleCPUOffloadScheduler:
         cpu_full = False
         for covered, node in enumerate(order):
             if covered >= self._target_free and len(chosen) >= shortfall:
+                break
+            if len(chosen) >= budget_blocks:
+                # The copy road is full: this walk stops here and the next
+                # one (once these land) continues down the same order.
                 break
             if len(chosen) >= num_cpu_free:
                 cpu_full = True
