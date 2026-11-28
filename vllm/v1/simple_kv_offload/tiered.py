@@ -64,7 +64,11 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
+from vllm.v1.simple_kv_offload.manager import (
+    LoadRequestState,
+    SimpleCPUOffloadScheduler,
+    TransferMeta,
+)
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -228,6 +232,27 @@ class RestoreStats:
     # blocks' copies cost more than a chunk or than RAM had room for, nothing
     # they could wait for being under way (no load, no chunked restore).
     started_without_room: int = 0
+    # The return lane (G4): lookups answered with an async external hit;
+    # hits whose copies the scheduler allocated room for and were issued;
+    # hits the scheduler took fewer tokens than (so the request resumed
+    # short); hits dropped before any copy (no allocation, or a second
+    # lookup); and lane requests that left with their copy still in flight.
+    lane_hits: int = 0
+    lane_sent: int = 0
+    lane_lands: int = 0
+    # Blocks the lane's copies moved, and how many of its resumes were whole
+    # exact-end units: a lane resume is a RAM resume too, counted the same
+    # way a restore's is (`restored_frontiers`).
+    lane_blocks: int = 0
+    lane_frontiers: int = 0
+    # Step from "its copy landed" to "it holds blocks": 0 is the pass the
+    # copy landed in, 1 the next (a step's loads land after it).
+    lane_admit_0: int = 0
+    lane_admit_1: int = 0
+    lane_admit_over_1: int = 0
+    lane_short: int = 0
+    lane_dropped: int = 0
+    lane_aborted: int = 0
     # The fields below are exported as `ADMISSION_EVENT_TO_FIELD` events,
     # `SEARCH_EVENT_TO_FIELD` events, `SCHEDULER_PART_TO_FIELD` seconds and
     # `PEAK_KIND_TO_FIELD` gauges.
@@ -335,6 +360,17 @@ RESTORE_EVENT_TO_FIELD = {
         "chunks",
         "chunked_aborted",
         "started_without_room",
+        "lane_hits",
+        "lane_sent",
+        "lane_lands",
+        "lane_blocks",
+        "lane_frontiers",
+        "lane_admit_0",
+        "lane_admit_1",
+        "lane_admit_over_1",
+        "lane_short",
+        "lane_dropped",
+        "lane_aborted",
     )
 }
 # `vllm:tiered_kv_admission_total{event}`: how waiting requests got room.
@@ -548,6 +584,7 @@ class _Restore:
     done_at: float = 0.0
     orphaned: bool = False
     reset: bool = False
+
     # A chunked restore (`_start_chunked`): RAM blocks still to load, pinned,
     # the point's own last (`num_tail` of them); chunks sent and not landed;
     # its place in the queue; when it last took GPU blocks; whether it gave
@@ -578,6 +615,40 @@ class _Restore:
     @property
     def num_pinned(self) -> int:
         return len(self.pinned) + len(self.loads)
+
+
+@dataclass(slots=True)
+class _Lane:
+    """A returning turn's async external hit (G4).
+
+    The RAM tier holds the point's blocks, so instead of restoring them and
+    waiting for room in `self.waiting` -- where the request also inherits the
+    head rule -- the lookup reports them as an external hit
+    (`(hit_length, True)`). The copy itself is then the base class's protocol
+    (`_pending_cpu_hits`): the scheduler allocates the destination blocks and
+    `update_state_after_alloc` pairs them with the RAM sources. What is left
+    is the tiered connector's own bookkeeping -- the point's exact-end state
+    and Mamba state, which become units of the checkpoint graph again when
+    the copy lands (`_lane_landed`)."""
+
+    request_id: str
+    # The point the request resumes at, in absolute tokens.
+    num_tokens: int
+    frontier: _Unit | None
+    state: tuple[BlockHash, int] | None
+    # (group id, destination GPU block, RAM source) as the scheduler
+    # allocated them: the point's checkpoint keys go on these blocks when the
+    # request is admitted, as their secondary keys.
+    pairs: list[tuple[int, KVCacheBlock, KVCacheBlock]] = field(
+        default_factory=list
+    )
+    # Per group, the (block index, RAM source) the lookup found. The base
+    # class's `_pending_cpu_hits` carries the blocks alone; the index is what
+    # places a state at the block its position falls in.
+    slots: list[list[tuple[int, KVCacheBlock]]] = field(default_factory=list)
+    # The step its copy landed in, so the admission can be timed: a lane's
+    # whole point is that the request is admitted in that pass.
+    landed_step: int = -1
 
 
 @dataclass
@@ -858,6 +929,13 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._load_event_pending_counts: dict[int, int] = {}
         self._loading_cpu: set[int] = set()
         self._num_pinned = 0
+        # Return lane (G4): hits reported to the scheduler and not yet
+        # loaded, by request (`_lane_hit`, `_lane_landed`), and the requests
+        # each load event with one must hear back from before the restores
+        # sharing it are released (`_lane_events`).
+        self._lanes: dict[str, _Lane] = {}
+        self._lane_adopts: dict[str, _Lane] = {}
+        self._lane_events: dict[int, set[str]] = {}
         # Request -> when it first waited for room to restore into. The first
         # of them in the queue (its id and queue position), and the RAM blocks
         # it would load, pinned so that making room does not evict them.
@@ -1352,6 +1430,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         request_id = request.request_id
+        if request_id in self._lanes:
+            # A hit reported and not allocated for (a refusal, or a second
+            # lookup this step): its RAM pins go back, and this lookup
+            # reports the hit again for wherever the request is now.
+            self._drop_lane(request_id)
         restore = self._restores.get(request_id)
         if restore is not None:
             if not restore.done:
@@ -1383,6 +1466,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             if not request.skip_reading_external_kv:
                 plan, chain = self._plan(request, num_computed_tokens)
                 planned = True
+                lane = self._lane_hit(request, plan, num_computed_tokens)
+                if lane is not None:
+                    return lane
             if plan is not None and not self._pack:
                 self.restore_stats.waited_behind += 1
                 self._outcome(request_id, "behind")
@@ -1396,6 +1482,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             return 0, False
         if not planned:
             plan, chain = self._plan(request, num_computed_tokens)
+        if plan is not None:
+            lane = self._lane_hit(request, plan, num_computed_tokens)
+            if lane is not None:
+                return lane
         if plan is None:
             self._stop_waiting(request_id)
             self._outcome(request_id, "gpu_only")
@@ -1407,6 +1497,187 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             return self._start_restore(request, plan, chain)
         finally:
             self.restore_stats.lookup_room_ns += time.perf_counter_ns() - started
+
+    def _lane_hit(
+        self, request: "Request", plan: _Plan | None, local_hit: int
+    ) -> tuple[int, bool] | None:
+        """The return lane (G4): report `plan` as an async external hit
+        instead of restoring it and waiting for room, when that is exactly
+        what it is.
+
+        Only when the GPU holds nothing of the point (`local_hit == 0`) and
+        every block of it is a RAM one: the scheduler credits an external hit
+        on top of its own local hit, so a span shorter than the plan would
+        resume the request at blocks nothing loaded. The point must also be
+        one RAM holds a state of (an exact end, or a Mamba state) -- what
+        `plan.frontier`/`plan.state` say -- those being the points a
+        session's next turn resumes at. Anything else keeps the restore path.
+
+        The hit is handed over in the protocol the base class already
+        implements for the simple connector (`_pending_cpu_hits`): it pins
+        the RAM blocks, `update_state_after_alloc` pairs each group's with
+        the destination blocks the scheduler allocated for it and issues the
+        copies, and the worker reports the request as loaded
+        (`finished_recving`), which is when this connector adopts the point's
+        state again (`_lane_landed`)."""
+        if plan is None or local_hit or plan.num_tokens <= 0:
+            return None
+        if plan.frontier is None and plan.state is None:
+            return None
+        if any(p.on_gpu for p in plan.pieces):
+            return None
+        request_id = request.request_id
+        # The attention pages of the span are its chain, in index order; what
+        # follows it in the plan is one block per group of the point, and the
+        # plan built it in the unit's own group order (a Mamba state's block
+        # often has a *page* hash of its own, so the block cannot say which
+        # group it is serving).
+        by_group: list[list[tuple[int, KVCacheBlock]]] = [
+            [] for _ in range(len(self.group_block_sizes))
+        ]
+        for index, piece in enumerate(plan.pieces[: plan.num_chain]):
+            block = piece.block
+            if not block.is_null:
+                by_group[get_group_id(block.block_hash)].append((index, block))
+        if plan.frontier is not None:
+            groups = tuple(plan.frontier.groups)
+        else:
+            groups = tuple(self.mamba_gids)
+        tail = plan.pieces[plan.num_chain :]
+        # A point inside a block also carries the page it ends in, on top of
+        # the one block per group: it is the block of token `num_tokens - 1`
+        # in the attention group, the same index the states take in theirs.
+        page_tail = None
+        if len(tail) == len(groups) + 1:
+            page_tail, tail = tail[-1], tail[:-1]
+        if len(tail) != len(groups):
+            # Window blocks, or more than one block per group: a pairing this
+            # cannot place, so the point keeps the restore path.
+            return None
+        if page_tail is not None and not page_tail.block.is_null:
+            index = (plan.num_tokens - 1) // self.group_block_sizes[self.fa_gidx]
+            by_group[self.fa_gidx].append((index, page_tail.block))
+        for group_id, piece in zip(groups, tail):
+            block = piece.block
+            if block.is_null:
+                continue
+            # The block that holds the last of the point's tokens: a Mamba
+            # state cached at the end of N tokens sits in the block of token
+            # N-1, which is also the last page of the point's own chain (the
+            # hybrid unit shares that block).
+            index = (plan.num_tokens - 1) // self.group_block_sizes[group_id]
+            by_group[group_id].append((index, block))
+        sources = [block for group in by_group for _index, block in group]
+        if not sources:
+            return None
+        cpu_pool = self.cpu_block_pool
+        # RAM has to keep them pinned until the copy is issued; the base class
+        # takes the pin and releases it as `update_state_after_alloc` issues
+        # the copies. If RAM cannot, the restore path waits for room instead.
+        if cpu_pool.get_num_free_blocks() - self._kept_copies() < len(sources):
+            return None
+        cpu_pool.touch(sources)
+        self._pending_cpu_hits[request_id] = (
+            [[block for _index, block in group] for group in by_group],
+            plan.num_tokens,
+            local_hit,
+        )
+        self._lanes[request_id] = _Lane(
+            request_id,
+            plan.num_tokens,
+            plan.frontier,
+            plan.state,
+            slots=by_group,
+        )
+        # The request never waits, so nothing here counts as a wait.
+        self._stop_waiting(request_id)
+        # It resumes from RAM, at the point itself: the scheduler's own
+        # `observe_admission` reads both, before the copy lands.
+        self._admitted_from_ram.add(request_id)
+        self._admitted_points[request_id] = plan.num_tokens
+        self.restore_stats.lane_hits += 1
+        self._outcome(request_id, "lane")
+        return plan.num_tokens, True
+
+    def _issue_lane(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        pending: tuple[tuple[list[KVCacheBlock], ...], int, int] | None,
+        num_external_tokens: int,
+    ) -> None:
+        """Pair a lane hit's RAM sources with the blocks the scheduler
+        allocated for them, group by group, and issue the copies as one load
+        event (`_reqs_to_load`, which the base class's `build_connector_meta`
+        turns into the event and the worker reports back as
+        `finished_recving`)."""
+        request_id = request.request_id
+        stats = self.restore_stats
+        lane = self._lanes.get(request_id)
+        if pending is None or lane is None or num_external_tokens <= 0:
+            if pending is not None:
+                self._free_pending_cpu_hit(pending)
+            self._drop_lane(request_id)
+            return
+        by_group = lane.slots
+        pool = self._gpu_block_pool
+        assert pool is not None
+        ids = blocks.get_block_ids()
+        gpu_ids: list[int] = []
+        cpu_ids: list[int] = []
+        touched: list[KVCacheBlock] = []
+        groups_touched: list[int] = []
+        for group_id, sources in enumerate(by_group):
+            if not sources or group_id >= len(ids):
+                continue
+            # Every source sits at the index the plan gave it: the pages of
+            # the span in order, a state at the block its position falls in.
+            dests = ids[group_id]
+            for index, cpu_block in sources:
+                if cpu_block.is_null or index >= len(dests):
+                    continue
+                gpu_ids.append(dests[index])
+                cpu_ids.append(cpu_block.block_id)
+                touched.append(cpu_block)
+                groups_touched.append(group_id)
+        if not gpu_ids:
+            self._free_pending_cpu_hit(pending)
+            self._drop_lane(request_id)
+            return
+        if num_external_tokens < lane.num_tokens:
+            # A token budget trimmed the hit: the request resumes short of
+            # the point, and the stats say so.
+            stats.lane_short += 1
+            self._admitted_points[request_id] = num_external_tokens - (
+                num_external_tokens % self.hash_block_size
+            )
+        self.cpu_block_pool.touch(touched)
+        # The lookup's pin is released here and taken again for the load: it
+        # is held until `finished_recving` (`_cleanup_load_request`).
+        self._free_pending_cpu_hit(pending)
+        pool.touch([pool.blocks[block_id] for block_id in gpu_ids])
+        self._reqs_to_load[request_id] = LoadRequestState(
+            request=request, transfer_meta=TransferMeta(gpu_ids, cpu_ids)
+        )
+        lane.pairs = [
+            (group_id, pool.blocks[block_id], block)
+            for group_id, block_id, block in zip(groups_touched, gpu_ids, touched)
+        ]
+        stats.lane_sent += 1
+        stats.lane_blocks += len(gpu_ids)
+        if lane.frontier is not None:
+            stats.lane_frontiers += 1
+        self._outcome(request_id, "lane_sent")
+
+    def _drop_lane(self, request_id: str) -> None:
+        """A hit the request never took (it left, or was looked up again):
+        its RAM pin goes back."""
+        lane = self._lanes.pop(request_id, None)
+        pending = self._pending_cpu_hits.pop(request_id, None)
+        if pending is not None:
+            self._free_pending_cpu_hit(pending)
+        if lane is not None:
+            self.restore_stats.lane_dropped += 1
 
     def _outcome(self, request_id: str, outcome: str) -> None:
         """Count a lookup's outcome; one that leaves the request waiting is
@@ -2849,9 +3120,19 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._log_summary()
         if not self._unsent:
             return meta
-        assert meta.load_event < 0, "the tiered connector loads only restores"
-        event = self._load_event_counter
-        self._load_event_counter += 1
+        # The base class's own load event, if this step has one: that is a
+        # lane hit's, whose request waits in `WAITING_FOR_REMOTE_KVS` and so
+        # has to be named in `load_event_to_reqs` (the worker reports it as
+        # `finished_recving`, and the scheduler unblocks it on that). A
+        # restore's request waits in `self.waiting` instead and reads its
+        # blocks on a later lookup, so its copies can share the event: the
+        # reports of the lane requests sharing it release them
+        # (`_lane_landed`).
+        event = meta.load_event
+        if event < 0:
+            event = self._load_event_counter
+            self._load_event_counter += 1
+            meta.load_event = event
         for restore, pairs in self._unsent:
             restore.event = event
             restore.in_flight += 1
@@ -2859,9 +3140,36 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 meta.load_gpu_blocks.append(gpu_block.block_id)
                 meta.load_cpu_blocks.append(cpu_block.block_id)
         self._restores_by_event[event] = self._unsent
+        shared = meta.load_event_to_reqs.get(event)
+        if shared:
+            self._lane_events[event] = set(shared)
         self._unsent = []
-        meta.load_event = event
         return meta
+
+    def _lane_landed(self, request_id: str) -> None:
+        """A lane hit's copy has landed: adopt the point's state again, and
+        release whatever restores shared its load event."""
+        lane = self._lanes.pop(request_id, None)
+        if lane is None:
+            return
+        self.restore_stats.lane_lands += 1
+        lane.landed_step = self._step
+        # The point's checkpoint keys are published at admission, not here:
+        # `cache_block_under_key` sets a block's *own* hash when it has none,
+        # and these blocks are the request's, which the scheduler caches
+        # itself when the load lands (`delay_cache_blocks`). Publishing first
+        # would make a checkpoint key the block's hash and trip
+        # `BlockPool.cache_full_blocks`'s promotion assertion.
+        self._lane_adopts[request_id] = lane
+        if not self._lane_events:
+            return
+        for event, left in list(self._lane_events.items()):
+            if request_id not in left:
+                continue
+            left.discard(request_id)
+            if not left:
+                del self._lane_events[event]
+                self._complete(event)
 
     def on_evicted(self, block: KVCacheBlock) -> None:
         """SpillGuard: also note a GPU block leaving with no copy in RAM for
@@ -2930,6 +3238,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
 
     def _update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         super().update_connector_output(connector_output)
+        for request_id in list(connector_output.finished_recving or []):
+            self._lane_landed(request_id)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, SimpleCPUOffloadWorkerMetadata):
             return
@@ -3003,25 +3313,37 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
     def _register_units(self, restore: _Restore) -> None:
         """The restored state becomes a unit of the checkpoint graph again,
         and an exact-end state a GPU frontier."""
+        self._register_point(restore.frontier, restore.state)
+
+    def _register_point(
+        self,
+        unit: _Unit | None,
+        state: tuple[BlockHash, int] | None,
+        blocks: dict[int, KVCacheBlock] | None = None,
+    ) -> None:
+        """`_register_units`, from a resume point rather than a restore: a
+        lane hit's request is never restored (`_Lane`)."""
         checkpoints = self._checkpoints
         if checkpoints is None:
             return
-        if restore.state is not None:
-            key, num_tokens = restore.state
+        if state is not None:
+            key, num_tokens = state
             if checkpoints.complete(key) and key not in checkpoints.graph.units:
                 checkpoints.state_cached(key, num_tokens, None)
-        unit = restore.frontier
         if unit is None:
             return
-        pool = self._gpu_block_pool
-        assert pool is not None
-        gpu = pool.cached_block_hash_to_block
-        blocks = {}
-        for group_id in unit.groups:
-            block = gpu.get_one_block(make_block_hash_with_group_id(unit.key, group_id))
-            if block is None:
-                return
-            blocks[group_id] = block
+        if blocks is None:
+            pool = self._gpu_block_pool
+            assert pool is not None
+            gpu = pool.cached_block_hash_to_block
+            blocks = {}
+            for group_id in unit.groups:
+                block = gpu.get_one_block(
+                    make_block_hash_with_group_id(unit.key, group_id)
+                )
+                if block is None:
+                    return
+                blocks[group_id] = block
         if checkpoints.frontiers.adopt(
             unit.key, unit.anchor, unit.num_tokens, unit.suffix, blocks
         ):
@@ -3035,7 +3357,18 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
     ) -> None:
-        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        # A lane hit is paired here rather than by the base class: the same
+        # protocol (`_pending_cpu_hits`, `_reqs_to_load`), but the point may
+        # end inside a block -- the fork's own granularity -- which the base's
+        # pairing asserts against (`num_external_tokens % hash_block_size`).
+        request_id = request.request_id
+        is_lane = request_id in self._lanes
+        pending = self._pending_cpu_hits.pop(request_id, None) if is_lane else None
+        super().update_state_after_alloc(
+            request, blocks, 0 if is_lane else num_external_tokens
+        )
+        if is_lane:
+            self._issue_lane(request, blocks, pending, num_external_tokens)
         self._no_chunk.discard(request.request_id)
         self._alloc_held_since.pop(request.request_id, None)
         if self._claim is not None and self._claim[0] == request.request_id:
@@ -3101,6 +3434,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self, request: "Request", block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
         request_id = request.request_id
+        if request_id in self._lanes:
+            # Reported a hit and left before its copy was issued.
+            self.restore_stats.lane_aborted += 1
+            self._drop_lane(request_id)
         restore = self._restores.get(request_id)
         if restore is not None:
             if restore.done:
@@ -3499,6 +3836,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         return units
 
     def reset(self) -> bool:
+        for request_id in list(self._lanes):
+            # Reported hits the scheduler never allocated for.
+            self._drop_lane(request_id)
+        self._lane_events.clear()
         for restore, pairs in self._unsent:
             # Never sent: nothing reads their blocks.
             restore.reset = True
@@ -3684,6 +4025,23 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         """Record how many tokens the admitted request recomputes that a
         finished request had already processed, by the tier it resumed from."""
         request_id = request.request_id
+        lane = self._lane_adopts.pop(request_id, None)
+        if lane is not None:
+            # A lane hit's blocks are the request's own, and the scheduler has
+            # just cached them under its page hashes: the point's checkpoint
+            # keys go on as their secondary keys, the only order that does not
+            # fight `cache_full_blocks`.
+            blocks: dict[int, KVCacheBlock] = {}
+            for group_id, gpu_block, _cpu_block in lane.pairs:
+                blocks.setdefault(group_id, gpu_block)
+            self._register_point(lane.frontier, lane.state, blocks or None)
+            steps = self._step - lane.landed_step if lane.landed_step >= 0 else 0
+            if steps <= 0:
+                self.restore_stats.lane_admit_0 += 1
+            elif steps == 1:
+                self.restore_stats.lane_admit_1 += 1
+            else:
+                self.restore_stats.lane_admit_over_1 += 1
         # Every admission, a preempted request's again too: where it resumed.
         restored = request_id in self._admitted_from_ram
         self._admitted_from_ram.discard(request_id)

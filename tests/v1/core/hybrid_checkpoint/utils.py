@@ -95,6 +95,7 @@ def tiered_cpu_connector(
     ram_state_spacing_blocks: int = 8,
     copy_ahead_blocks: int = 0,
     prefill_cost_polynomial: dict[str, list[float]] | None = None,
+    chat_pool_fraction: float | None = None,
 ) -> KVTransferConfig:
     """The tiered connector: a RAM pool of `num_cpu_blocks` that extends VRAM,
     restoring into the GPU prefix cache before each lookup."""
@@ -126,6 +127,11 @@ def tiered_cpu_connector(
             # Its tests were written for the restore wait and the queue behind
             # it; pack admission is tested on CUDA.
             "admission": "legacy",
+            **(
+                {}
+                if chat_pool_fraction is None
+                else {"chat_pool_fraction": chat_pool_fraction}
+            ),
         },
     )
 
@@ -145,6 +151,8 @@ def make_hybrid_scheduler(
     ring_compression_ratio: int | None = None,
     async_scheduling: bool = False,
     kv_events_config: KVEventsConfig | None = None,
+    max_num_inflight_kv_loads: int | None = None,
+    policy: str = "fcfs",
     **cache_kwargs: Any,
 ) -> Scheduler:
     """`cache_kwargs` are CacheConfig fields; `ring` 0 builds no ring.
@@ -169,6 +177,8 @@ def make_hybrid_scheduler(
             is_encoder_decoder=False,
             watermark=0.0,
             async_scheduling=async_scheduling,
+            max_num_inflight_kv_loads=max_num_inflight_kv_loads,
+            policy=policy,
         ),
         cache_config=CacheConfig(
             block_size=block_size,

@@ -50,6 +50,7 @@ def make_engine(
     ram_eviction: str = "lru",
     ram_state_spacing_blocks: int = 8,
     copy_ahead_blocks: int = 0,
+    max_num_inflight_kv_loads: int | None = None,
 ) -> Engine:
     """The tiered connector with a RAM pool of `num_cpu_blocks`, or (None) no
     connector."""
@@ -66,6 +67,7 @@ def make_engine(
         num_speculative_blocks=DRAFTS,
         async_scheduling=async_scheduling,
         mamba_frontier_checkpoint=True,
+        max_num_inflight_kv_loads=max_num_inflight_kv_loads,
         kv_transfer_config=(
             None
             if num_cpu_blocks is None
@@ -134,7 +136,10 @@ def test_sessions_restored_from_ram_resume_where_a_gpu_that_never_evicts_does(
     resumed = rotate(engine)
     assert_nothing_lost(engine)
     stats = manager(engine).restore_stats
-    assert stats.completed > 0 and stats.restored_frontiers > 0, stats
+    # Resumed whole exact ends out of RAM: by a restore, or by the return
+    # lane, which admits the request itself and so is not a restore.
+    assert stats.completed + stats.lane_lands > 0, stats
+    assert stats.restored_frontiers + stats.lane_frontiers > 0, stats
     expected = rotate(roomy_engine(async_scheduling, hash_block_size))
     assert resumed == expected, (resumed, expected)
     # No session shares another's prefix: no junction.
@@ -712,10 +717,12 @@ def test_a_queued_turns_session_stays_on_the_gpu(protect: bool):
     b_moved = sum(gpu.get_one_block(key) is None for key in b_pages)
     stats = tier.restore_stats
     point = len(tier.mamba_gids) + 1
+    # Moved out of RAM, by a restore or by the return lane's own copy.
+    moved = stats.restored_blocks + stats.lane_blocks
     if protect:
-        assert stats.restored_blocks <= point and b_moved > 0, (stats, b_moved)
+        assert moved <= point and b_moved > 0, (stats, b_moved)
     else:
-        assert stats.restored_blocks > point, stats
+        assert moved > point, stats
     assert_nothing_lost(engine)
 
 
@@ -886,7 +893,11 @@ def test_a_shared_prefix_state_comes_back_from_ram(
         roomy_engine(async_scheduling, hash_block_size), fillers=True
     )
     assert resumed[2:] == expected[2:], (resumed, expected)
-    assert manager(engine).restore_stats.completed >= 3
+    # RAM served every resume from the third session on, by whichever of its
+    # two paths: a restore, or the return lane's async external hit (which
+    # the scheduler admits itself and so never counts as a restore).
+    stats = manager(engine).restore_stats
+    assert stats.completed + stats.lane_lands >= 3
     assert_nothing_lost(engine)
 
 

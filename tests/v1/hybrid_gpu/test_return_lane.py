@@ -79,11 +79,15 @@ def test_a_return_is_never_held_behind_a_restore(engine, record_property):
     short = [t for t in turns if t.short_by > 0]
     record_property("short_resumes", len(short))
 
-    # A return is a hit the scheduler allocates for, so it never waits in
-    # `self.waiting` for room, for the head, or behind another restore.
-    assert changed.get("restore.waited_behind", 0) == 0, changed
-    assert changed.get("restore.waited_cap", 0) == 0, changed
-    assert changed.get("restore.gave_up", 0) == 0, changed
+    # A return the lane serves is a hit the scheduler allocates for: it is
+    # admitted in the pass its copy lands, never in `self.waiting` for room,
+    # for the head, or behind another restore. Measured on the lane's own
+    # requests -- the restores that remain serve the resumes the lane cannot
+    # take (a point the GPU still holds in part, a window tail), and they are
+    # what G5 counts.
+    assert changed.get("restore.lane_hits", 0) > 0, changed
+    assert changed.get("restore.lane_lands", 0) > 0, changed
+    assert changed.get("restore.lane_admit_over_1", 0) == 0, changed
     # And its hit is the session's exact end, which is what the lane is for.
     assert not short, (
         f"{len(short)} of {len(turns)} turns resumed short of their session's "

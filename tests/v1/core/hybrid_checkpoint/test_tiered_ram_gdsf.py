@@ -57,10 +57,11 @@ def test_frequency_follows_a_session_into_ram_and_back(async_scheduling: bool):
     assert policy._freq(policy.sessions[key], policy.now()) == pytest.approx(
         3.0, rel=0.05
     )
-    restores = manager(engine).restore_stats.completed
+    stats = manager(engine).restore_stats
+    rescheduled = stats.completed + stats.lane_lands
     engine.add("s4", tokens, 17)
     engine.run("s4")
-    assert manager(engine).restore_stats.completed > restores
+    assert stats.completed + stats.lane_lands > rescheduled
     assert key not in policy.sessions
     assert policy.sessions[next(reversed(policy.sessions))].freq == pytest.approx(
         4.0, rel=0.05
