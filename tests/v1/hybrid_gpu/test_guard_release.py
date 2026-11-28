@@ -98,6 +98,9 @@ def test_full_ram_keeps_the_guard(engine, record_property):
     assert len(turns) >= 2 * _AGENTS, f"agents stalled: {len(turns)} turns"
     assert elapsed <= _MAX_SECONDS, f"livelock: {elapsed:.0f} s, {changed}"
     assert changed.get("spill.unspilled_evicted_blocks", 0) == 0, changed
+    # The guard is a backstop, not a mechanism: with RAM full the demoter
+    # keeps copies coming, so no held allocation ever has to be let go.
+    assert changed.get("spill.guard_releases", 0) == 0, changed
 
 
 def test_guard_holds_while_a_copy_is_in_flight(engines, monkeypatch, record_property):
@@ -143,8 +146,9 @@ def test_guard_holds_while_a_copy_is_in_flight(engines, monkeypatch, record_prop
         record_property(name, value)
 
     # The run did what it checks: allocations waited for copies. With the
-    # limit at 0 a hold with nothing in flight and nothing to store lets go
-    # at once (a block may leave uncopied then: recorded above); one with a
-    # copy in flight never does.
+    # limit at 0, a hold that has nothing in flight and nothing left to store
+    # would let go at once under the old rule; the demoter keeps something to
+    # store, so no hold ends at all (G3.3: the guard is a backstop).
     assert changed.get("spill.held_allocations", 0) > 0, changed
     assert changed.get("spill.guard_releases_in_flight", 0) == 0, changed
+    assert changed.get("spill.guard_releases", 0) == 0, changed
