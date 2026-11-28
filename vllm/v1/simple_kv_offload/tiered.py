@@ -30,7 +30,7 @@ the connector finds the deepest point the request can resume at with blocks
 from either tier, loads the blocks only RAM holds into GPU blocks, caches them
 under their own keys (re-indexing an exact-end state as a GPU frontier), and
 pins them until the request is admitted. The ordinary GPU lookup then makes
-the hit; no tokens are ever loaded as an external suffix, so a session split
+the hit; a returning turn is an async external hit the scheduler allocates for, so a session split
 across the tiers in any order resumes whole. Restores run side by side while
 a step's blocks stay free for the running requests (`_start_restore`). A
 request waits for room to restore into as long as blocks take to free up;
@@ -150,10 +150,6 @@ _TIER_BLOCKS_EVERY_S = 5.0
 _UNRANKED_EVERY_S = 30.0
 # Ladder points by what they did (`_note_ladder_outcome`): resumes at a
 # ladder point and the tokens it saved over the point below.
-LADDER_EVENTS = (
-    "payoff_resumes",
-    "payoff_tokens",
-)
 _HEAD_PASS_S = 5.0
 # Steps between lookups of what a queued request resumes from
 # (`observe_queue`): a running request may compute a deeper point it can
@@ -473,15 +469,6 @@ WAIT_REASONS = (
     "not_reached",
 )
 # What an admitted request resumed its session at (`_point_kind`).
-RESUME_POINT_KINDS = (
-    "exact_end",
-    "near_end",
-    "prompt_tail",
-    "ladder",
-    "shared",
-    "other",
-    "none",
-)
 # Admissions remembered, the most recent (`recent_resumes`).
 _RECENT_RESUMES = 4096
 
@@ -635,7 +622,6 @@ class _Lane:
     and Mamba state, which become units of the checkpoint graph again when
     the copy lands (`_lane_landed`)."""
 
-    request_id: str
     # The point the request resumes at, in absolute tokens.
     num_tokens: int
     frontier: _Unit | None
@@ -780,13 +766,13 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._spill_ns_snapshot = (0, 0)
         # A session's checkpoint ladder (`_ladder`): its first rung this many
         # blocks back from its end, each further one twice as far, by session
-        # (state -> position); ladder events (`LADDER_EVENTS`).
+        # (state -> position); ladder events.
         self._ladder_blocks = ram_ladder_blocks
         self._rungs_by: dict[BlockHash, dict[BlockHash, int]] = {}
         self.ladder_events: Counter[str] = Counter()
         self._ladder_events_snapshot: Counter[str] = Counter()
         # Resumes by the kind of point they landed on and the tier
-        # (`RESUME_POINT_KINDS`).
+        # : inside a block, an exact end, a page, a window.
         self.resume_points: Counter[tuple[str, str]] = Counter()
         self._resume_points_snapshot: Counter[tuple[str, str]] = Counter()
         self._summary_ladder: Counter[str] = Counter()
@@ -1607,7 +1593,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             local_hit,
         )
         self._lanes[request_id] = _Lane(
-            request_id,
             plan.num_tokens,
             plan.frontier,
             plan.state,
@@ -3174,6 +3159,17 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         """A lane hit's copy has landed: adopt the point's state again, and
         release whatever restores shared its load event."""
         lane = self._lanes.pop(request_id, None)
+        # The event's members are released whatever became of the lane: a
+        # request that left while its copy was in flight has no lane left,
+        # but it is still one of the reporters that keep a shared restore
+        # event open (`request_finished` drops the lane, not the event).
+        for event, left in list(self._lane_events.items()):
+            if request_id not in left:
+                continue
+            left.discard(request_id)
+            if not left:
+                del self._lane_events[event]
+                self._complete(event)
         if lane is None:
             return
         self.restore_stats.lane_lands += 1
@@ -3185,15 +3181,6 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         # would make a checkpoint key the block's hash and trip
         # `BlockPool.cache_full_blocks`'s promotion assertion.
         self._lane_adopts[request_id] = lane
-        if not self._lane_events:
-            return
-        for event, left in list(self._lane_events.items()):
-            if request_id not in left:
-                continue
-            left.discard(request_id)
-            if not left:
-                del self._lane_events[event]
-                self._complete(event)
 
     def on_evicted(self, block: KVCacheBlock) -> None:
         """SpillGuard: also note a GPU block leaving with no copy in RAM for
@@ -3458,6 +3445,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self, request: "Request", block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
         request_id = request.request_id
+        if request_id in self._lane_adopts:
+            # Landed, admitted-or-not: nothing will publish its checkpoint
+            # keys, and holding the lane would hold its blocks.
+            self._lane_adopts.pop(request_id, None)
+            self.restore_stats.lane_aborted += 1
         if request_id in self._lanes:
             # Reported a hit and left before its copy was issued.
             self.restore_stats.lane_aborted += 1
@@ -4106,7 +4098,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
 
     def _point_kind(self, request: "Request", session: BlockHash, point: int) -> str:
         """Which of `session`'s points a request resumed at `point` tokens
-        landed on (`RESUME_POINT_KINDS`): inside a block, an exact end (any
+        landed on: inside a block, an exact end (any
         token; a prompt tail sits at a hash unit); at a block boundary, a rung of
         its ladder, one of its other kept points (the last boundaries before
         its prompt end, its end, its loop start), a point sessions share, or

@@ -51,6 +51,7 @@ def make_engine(
     ram_state_spacing_blocks: int = 8,
     copy_ahead_blocks: int = 0,
     max_num_inflight_kv_loads: int | None = None,
+    chat_pool_fraction: float | None = None,
 ) -> Engine:
     """The tiered connector with a RAM pool of `num_cpu_blocks`, or (None) no
     connector."""
@@ -76,6 +77,7 @@ def make_engine(
                 ram_eviction,
                 ram_state_spacing_blocks,
                 copy_ahead_blocks,
+                chat_pool_fraction=chat_pool_fraction,
             )
         ),
     )

@@ -20,12 +20,22 @@ by arrival -- is the scheduler's own `_pick_head` over its async-KV queue
 all; the tests here pin the two bounds the lane itself owns.
 """
 
+import random
+
 import pytest
 
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.request import RequestStatus
 
-from .test_tiered_cpu_tier import BLOCK, make_engine, manager, roomy_engine, rotate
+from .test_tiered_cpu_tier import (
+    BLOCK,
+    make_engine,
+    manager,
+    prompt,
+    roomy_engine,
+    rotate,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -62,12 +72,15 @@ def test_an_agent_return_leaves_the_chat_reserve_standing():
     """An agent's return is refused the lane while the chat class's share is
     not free in RAM -- and the sessions still resume where they should, on
     the restore path, which waits for room instead of pinning it."""
-    engine = make_engine(True, BLOCK, num_blocks=40)
+    # The class's share is the whole tier and the class holds none of it, so
+    # an agent's return can never leave the reserve standing: it is refused
+    # the lane by the real rule, not by a patched method.
+    engine = make_engine(
+        True, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=1.0
+    )
     tier = manager(engine)
     assert not tier._priority_policy
-    # Every request is an agent here (the chat class only exists under
-    # `policy="priority"`), and its share is never free.
-    tier._chat_headroom = lambda: 10**9  # type: ignore[method-assign]
+    assert tier.ram_policy is not None and tier.ram_policy.chat_headroom() > 0
     resumed = rotate(engine)
     assert tier.restore_stats.lane_hits == 0, tier.restore_stats
     expected = rotate(roomy_engine(True, BLOCK))
@@ -86,3 +99,35 @@ def test_chat_headroom_is_the_class_share_of_the_tier():
     assert policy.chat_headroom() == 0
     policy._chat_blocks = 2
     assert policy.chat_headroom() == policy._chat_cap - 2
+
+
+def test_a_lane_aborted_after_landing_leaves_nothing_behind():
+    """A lane request that leaves between its copy landing and its admission
+    is dropped whole: no lane, no adoption entry, no event membership. The
+    adoption entry is set at landing and consumed at admission, so anything
+    that skips the admission has to drop it or hold its blocks forever."""
+    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
+    tier = manager(engine)
+    # Six sessions through a pool that holds about two: the points end up in
+    # RAM, which is what makes the next turn a lane hit.
+    rng = random.Random(5)
+    tokens = {s: prompt(s, rng.randrange(1000, 1400)) for s in range(6)}
+    for s in range(6):
+        request_id = f"r{s}t0"
+        engine.add(request_id, tokens[s], rng.choice((17, 90)))
+        engine.run(request_id)
+        tokens[s] = list(engine.requests[request_id].all_token_ids) + prompt(
+            2000 + s, rng.randrange(10, 90)
+        )
+    engine.add("late", tokens[0], 17)
+    for _ in range(12):
+        engine.step()
+        if tier._lane_adopts:
+            break
+    assert tier._lane_adopts, "the return never took the lane"
+    engine.scheduler.finish_requests(["late"], RequestStatus.FINISHED_ABORTED)
+    engine.step()
+    assert tier._lane_adopts == {}, tier._lane_adopts
+    assert tier._lanes == {}, tier._lanes
+    assert tier._lane_events == {}, tier._lane_events
+    assert tier._lane_events == {}, tier._lane_events
