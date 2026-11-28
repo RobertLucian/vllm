@@ -615,12 +615,13 @@ class _Lane:
     The RAM tier holds the point's blocks, so instead of restoring them and
     waiting for room in `self.waiting` -- where the request also inherits the
     head rule -- the lookup reports them as an external hit
-    (`(hit_length, True)`). The copy itself is then the base class's protocol
-    (`_pending_cpu_hits`): the scheduler allocates the destination blocks and
-    `update_state_after_alloc` pairs them with the RAM sources. What is left
-    is the tiered connector's own bookkeeping -- the point's exact-end state
-    and Mamba state, which become units of the checkpoint graph again when
-    the copy lands (`_lane_landed`)."""
+    (`(hit_length, True)`). The scheduler allocates the destination blocks,
+    `update_state_after_alloc` pairs them with the RAM sources and pins them,
+    and the worker reports the request as loaded (`finished_recving`), which
+    is when this connector registers the point's exact-end and Mamba states as
+    units of the checkpoint graph again (`_lane_landed`). Nothing is pinned
+    before that allocation: the scheduler looks up every waiting request in
+    every pass, and most of those passes cannot allocate for it."""
 
     # The point the request resumes at, in absolute tokens.
     num_tokens: int
@@ -632,9 +633,9 @@ class _Lane:
     pairs: list[tuple[int, KVCacheBlock, KVCacheBlock]] = field(
         default_factory=list
     )
-    # Per group, the (block index, RAM source) the lookup found. The base
-    # class's `_pending_cpu_hits` carries the blocks alone; the index is what
-    # places a state at the block its position falls in.
+    # Per group, the (block index, RAM source) the lookup found. The index is
+    # what places a state at the block its position falls in; `pairs` is what
+    # `_issue_lane` actually copied.
     slots: list[list[tuple[int, KVCacheBlock]]] = field(default_factory=list)
     # The step its copy landed in, so the admission can be timed: a lane's
     # whole point is that the request is admitted in that pass.
@@ -1421,10 +1422,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
     ) -> tuple[int | None, bool]:
         request_id = request.request_id
         if request_id in self._lanes:
-            # A hit reported and not allocated for (a refusal, or a second
-            # lookup this step): its RAM pins go back, and this lookup
-            # reports the hit again for wherever the request is now.
-            self._drop_lane(request_id)
+            # A hit reported for a pass that did not allocate for it: it holds
+            # nothing (no pin, no pending hit), so forgetting it is the whole
+            # of the work, and this lookup reports it again for wherever the
+            # request is now.
+            self._lanes.pop(request_id, None)
         restore = self._restores.get(request_id)
         if restore is not None:
             if not restore.done:
@@ -1511,13 +1513,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         `plan.frontier`/`plan.state` say -- those being the points a
         session's next turn resumes at. Anything else keeps the restore path.
 
-        The hit is handed over in the protocol the base class already
-        implements for the simple connector (`_pending_cpu_hits`): it pins
-        the RAM blocks, `update_state_after_alloc` pairs each group's with
-        the destination blocks the scheduler allocated for it and issues the
-        copies, and the worker reports the request as loaded
-        (`finished_recving`), which is when this connector adopts the point's
-        state again (`_lane_landed`)."""
+        Nothing is pinned here. `update_state_after_alloc` -- which only runs
+        for a request the pass actually allocated for -- pairs each group's
+        source with the destination the scheduler gave it, pins them there and
+        issues the copies (`_issue_lane`). A hit reported for a pass that
+        cannot allocate is therefore forgotten for free, which matters because
+        the scheduler looks every waiting request up in every pass."""
         if plan is None or local_hit or plan.num_tokens <= 0:
             return None
         if plan.frontier is None and plan.state is None:
@@ -1586,12 +1587,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             need += self._chat_headroom()
         if cpu_pool.get_num_free_blocks() - self._kept_copies() < need:
             return None
-        cpu_pool.touch(sources)
-        self._pending_cpu_hits[request_id] = (
-            [[block for _index, block in group] for group in by_group],
-            plan.num_tokens,
-            local_hit,
-        )
+        # No pin and no `_pending_cpu_hits` here: the scheduler looks every
+        # waiting request up in every pass, and most of those passes cannot
+        # allocate for it (`allocate_slots` comes after this call). A hit that
+        # is never taken must cost nothing, so the pin is taken in
+        # `_issue_lane`, where the copies actually start.
         self._lanes[request_id] = _Lane(
             plan.num_tokens,
             plan.frontier,
@@ -1623,9 +1623,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         request_id = request.request_id
         stats = self.restore_stats
         lane = self._lanes.get(request_id)
-        if pending is None or lane is None or num_external_tokens <= 0:
-            if pending is not None:
-                self._free_pending_cpu_hit(pending)
+        if pending is not None:
+            # Nothing arms a pending hit any more; the base class's pin would
+            # be a leak here.
+            self._free_pending_cpu_hit(pending)
+        if lane is None or num_external_tokens <= 0:
             self._drop_lane(request_id)
             return
         by_group = lane.slots
@@ -1645,12 +1647,21 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             for index, cpu_block in sources:
                 if cpu_block.is_null or index >= len(dests):
                     continue
+                # The source has to still be in RAM: nothing pinned it between
+                # the lookup and this allocation. Both happen inside one
+                # `schedule()`, so this is a guard against a walk evicting a
+                # block in that window, not an expected case.
+                assert (
+                    self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+                        cpu_block.block_hash
+                    )
+                    is not None
+                ), f"lane source {cpu_block.block_id} left RAM before its copy"
                 gpu_ids.append(dests[index])
                 cpu_ids.append(cpu_block.block_id)
                 touched.append(cpu_block)
                 groups_touched.append(group_id)
         if not gpu_ids:
-            self._free_pending_cpu_hit(pending)
             self._drop_lane(request_id)
             return
         if num_external_tokens < lane.num_tokens:
@@ -1660,10 +1671,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             self._admitted_points[request_id] = num_external_tokens - (
                 num_external_tokens % self.hash_block_size
             )
+        # The sources are held from here: `touch` puts them at the MRU end and
+        # the copy's own refs keep them until `finished_recving`
+        # (`_cleanup_load_request`). Nothing was pinned before this point.
         self.cpu_block_pool.touch(touched)
-        # The lookup's pin is released here and taken again for the load: it
-        # is held until `finished_recving` (`_cleanup_load_request`).
-        self._free_pending_cpu_hit(pending)
         pool.touch([pool.blocks[block_id] for block_id in gpu_ids])
         self._reqs_to_load[request_id] = LoadRequestState(
             request=request, transfer_meta=TransferMeta(gpu_ids, cpu_ids)
