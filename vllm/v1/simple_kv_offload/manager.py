@@ -176,6 +176,10 @@ class LazySpillStats:
 
     # GPU blocks stored as they neared eviction.
     stored_blocks: int = 0
+    # A GPU block the walk met again while its copy was in flight: single
+    # writer per key, so expected 0 (G3.2).
+    double_stores: int = 0
+
     # Allocations (one request, one step) that waited for blocks to be
     # stored first.
     held_allocations: int = 0
@@ -193,6 +197,10 @@ class LazySpillStats:
     # without a copy on any path: an allocation, a released or dropped
     # hybrid state unit. Includes unspilled_evicted_blocks.
     uncopied_evicted_blocks: int = 0
+    # Walk candidates skipped because a running request or a restore holds
+    # them: mutual exclusion with restores. A skip is the correct outcome, so
+    # this is recorded, not asserted (G3.2).
+    masked_demotions: int = 0
     # Holds: steps in a row with allocations held, from the first such step
     # to the first without one or a guard release; how long they lasted.
     hold_episodes: int = 0
@@ -1393,6 +1401,18 @@ class SimpleCPUOffloadScheduler:
             if policy is not None
             else gpu_pool.free_block_queue.iter_blocks_after(None)
         )
+        # The keys of the copies already on the road: a walk must not give one
+        # key two writers (its RAM entry appears only when a copy completes,
+        # `_uncopied`, so RAM alone cannot say whether one is coming).
+        extra_keys = gpu_pool.cached_block_hashes_by_block
+        inflight_keys = {
+            key
+            for block_id in self._in_flight_store_gpu_blocks
+            for key in (
+                gpu_pool.blocks[block_id].block_hash,
+                *extra_keys.get(block_id, ()),
+            )
+        }
         gpu_ids: list[int] = []
         pages: list[int] = []
         chosen: set[int] = set()
@@ -1408,11 +1428,25 @@ class SimpleCPUOffloadScheduler:
             if len(chosen) >= num_cpu_free:
                 cpu_full = True
                 break
+            if node.block_id in self._in_flight_store_gpu_blocks or any(
+                key in inflight_keys
+                for key in (node.block_hash, *extra_keys.get(node.block_id, ()))
+            ):
+                # Its copy is already on the road: storing it again would give
+                # one key two writers and two RAM blocks for it (G3.2, single
+                # writer per key).
+                self.lazy_spill_stats.double_stores += 1
+                continue
             if (
                 node.block_id in chosen
                 or node.block_id in self._unpinned_stores
                 or not self.needs_spill(node)
             ):
+                if node.ref_cnt:
+                    # A running request or a restore holds it (G3.2, mutual
+                    # exclusion: the walk moves on rather than copying under
+                    # a reader).
+                    self.lazy_spill_stats.masked_demotions += 1
                 continue
             # A block the CPU pool holds may still be held back for its
             # siblings (a unit that leaves the GPU whole).
