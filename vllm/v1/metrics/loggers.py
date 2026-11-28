@@ -693,6 +693,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             ),
             labelnames=labelnames,
         )
+        counter_admission_refused_with_hit = self._counter_cls(
+            name="vllm:admission_refused_with_hit_total",
+            documentation=(
+                "Waiting requests a scheduling pass could not allocate for "
+                "although the KV connector had reported external tokens for "
+                "them: the return lane's hits lost to room."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_admission_refused_with_hit = create_metric_per_engine(
+            counter_admission_refused_with_hit, per_engine_labelvalues
+        )
         self.counter_prefix_cache_queries = create_metric_per_engine(
             counter_prefix_cache_queries, per_engine_labelvalues
         )
@@ -1211,6 +1223,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     counters[engine_idx].inc(delta)
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
 
+            if scheduler_stats.admission_refused_with_hit:
+                self.counter_admission_refused_with_hit[engine_idx].inc(
+                    scheduler_stats.admission_refused_with_hit
+                )
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries
             )

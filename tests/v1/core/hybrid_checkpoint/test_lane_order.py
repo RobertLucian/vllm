@@ -28,6 +28,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.request import RequestStatus
 
+from vllm.v1.simple_kv_offload.tiered import LANE_OUTCOMES
+
 from .test_tiered_cpu_tier import (
     BLOCK,
     make_engine,
@@ -131,3 +133,22 @@ def test_a_lane_aborted_after_landing_leaves_nothing_behind():
     assert tier._lanes == {}, tier._lanes
     assert tier._lane_events == {}, tier._lane_events
     assert tier._lane_events == {}, tier._lane_events
+
+
+def test_the_lane_says_why_it_refused():
+    """Every refusal is labelled, so a window can say whether the lane is shut
+    by its own budgets (RAM room, the chat share, a load slot) or by the shape
+    of the point (no state, pieces on the GPU, a window tail). Without this the
+    97 % drop rate in the full-size run was unattributable."""
+    engine = make_engine(
+        True, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=1.0
+    )
+    tier = manager(engine)
+    rotate(engine)
+    outcomes = tier.restore_stats.lane_outcomes
+    assert outcomes, "no refusal was counted at all"
+    assert set(outcomes) <= set(LANE_OUTCOMES), set(outcomes) - set(LANE_OUTCOMES)
+    # The class's share is the whole tier here, so the lane is shut on the
+    # reserve and the label says so rather than lumping it in with RAM room.
+    assert outcomes.get("chat_reserve", 0) > 0, outcomes
+    assert "ram_pins" not in outcomes, outcomes

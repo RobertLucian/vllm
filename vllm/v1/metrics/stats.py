@@ -250,6 +250,11 @@ class SchedulerStats:
     # (`STEP_PAST_REASONS`).
     num_step_pasts_by_reason: dict[str, int] = field(default_factory=dict)
 
+    # Waiting requests the pass could not allocate for *although the connector
+    # reported external tokens for them*: the one number that separates "no
+    # room" from "no budget" when a return is refused admission.
+    admission_refused_with_hit: int = 0
+
     # These are used for internal DP load-balancing.
     step_counter: int = 0
     current_wave: int = 0

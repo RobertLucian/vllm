@@ -298,6 +298,10 @@ class Scheduler(SchedulerInterface):
         self.step_pasts: Counter[str] = Counter()
         self.step_past_left_behind: Counter[str] = Counter()
         self._step_pasts_published: dict[str, int] = {}
+        # Waiting requests a pass could not allocate for although the connector
+        # had external tokens for them (published as a delta, like step-pasts).
+        self._admission_refused_with_hit = 0
+        self._admission_refused_published = 0
         self._head_starve_passes = 0
         self.running: list[Request] = []
 
@@ -1926,7 +1930,11 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
-                    # The request cannot be scheduled.
+                    # The request cannot be scheduled. If the connector had
+                    # already reported external tokens for it, this is the
+                    # refusal that costs a return its lane hit: room, not budget.
+                    if num_external_computed_tokens > 0:
+                        self._admission_refused_with_hit += 1
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -3956,7 +3964,11 @@ class Scheduler(SchedulerInterface):
             if delta:
                 step_pasts[key] = int(delta)
                 self._step_pasts_published[key] = total
+        refused = self._admission_refused_with_hit
+        refused_delta = refused - self._admission_refused_published
+        self._admission_refused_published = refused
         return SchedulerStats(
+            admission_refused_with_hit=refused_delta,
             num_step_pasts_by_reason=step_pasts,
             num_running_reqs=num_running,
             num_waiting_reqs=num_waiting - num_deferred,

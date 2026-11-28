@@ -249,6 +249,11 @@ class RestoreStats:
     # Longer than any queueing for room explains: a lane hit held for the
     # scheduler's own reasons rather than its copy's.
     lane_admit_over_4: int = 0
+    # Why a return did *not* take the lane, by reason (`LANE_OUTCOMES`). A
+    # return is looked at in every pass, so the reasons count attempts: this is
+    # the only place that says whether the lane is refused by its own budgets
+    # or by the shape of the point.
+    lane_outcomes: dict[str, int] = field(default_factory=dict)
     lane_short: int = 0
     lane_dropped: int = 0
     lane_aborted: int = 0
@@ -341,6 +346,22 @@ class RestoreStats:
 
 # event label value -> RestoreStats field name: the fields above the
 # unexported ones.
+# Why a return did not take the lane (`RestoreStats.lane_outcomes`).
+LANE_OUTCOMES = (
+    "no_plan",  # the tier found no resume point at all
+    "local_hit",  # the GPU already holds part of it
+    "no_point",  # no tokens to resume at
+    "no_state",  # a point, but neither an exact end nor a Mamba state
+    "on_gpu",  # every piece exists, some already on the GPU
+    "load_slot",  # --max-num-inflight-kv-loads is full
+    "tail_shape",  # more than one block per group (a window), or a page tail
+    "no_sources",  # nothing to copy
+    "ram_pins",  # RAM has no room for the sources
+    "chat_reserve",  # RAM has room, but not past the chat class's share
+    "issue_dropped",  # the hit was taken but the request left, or 0 external
+    "issue_no_pairs",  # the scheduler's blocks could not be paired with sources
+)
+
 RESTORE_EVENT_TO_FIELD = {
     f: f
     for f in (
@@ -1498,6 +1519,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             return 0
         return policy.chat_headroom()
 
+    def _lane_refused(self, reason: str) -> None:
+        """Count why a return kept the restore path (`LANE_OUTCOMES`)."""
+        outcomes = self.restore_stats.lane_outcomes
+        outcomes[reason] = outcomes.get(reason, 0) + 1
+
     def _lane_hit(
         self, request: "Request", plan: _Plan | None, local_hit: int
     ) -> tuple[int, bool] | None:
@@ -1519,17 +1545,21 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         issues the copies (`_issue_lane`). A hit reported for a pass that
         cannot allocate is therefore forgotten for free, which matters because
         the scheduler looks every waiting request up in every pass."""
-        if plan is None or local_hit or plan.num_tokens <= 0:
-            return None
+        if plan is None:
+            return self._lane_refused("no_plan")
+        if local_hit:
+            return self._lane_refused("local_hit")
+        if plan.num_tokens <= 0:
+            return self._lane_refused("no_point")
         if plan.frontier is None and plan.state is None:
-            return None
+            return self._lane_refused("no_state")
         if any(p.on_gpu for p in plan.pieces):
-            return None
+            return self._lane_refused("on_gpu")
         limit = self.vllm_config.scheduler_config.max_num_inflight_kv_loads
         if limit is not None and len(self._reqs_to_load) >= limit:
             # No load slot: reporting a hit the scheduler cannot take would
             # only cost a pin and a re-lookup next pass.
-            return None
+            return self._lane_refused("load_slot")
         request_id = request.request_id
         # The attention pages of the span are its chain, in index order; what
         # follows it in the plan is one block per group of the point, and the
@@ -1557,7 +1587,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         if len(tail) != len(groups):
             # Window blocks, or more than one block per group: a pairing this
             # cannot place, so the point keeps the restore path.
-            return None
+            return self._lane_refused("tail_shape")
         if page_tail is not None and not page_tail.block.is_null:
             index = (plan.num_tokens - 1) // self.group_block_sizes[self.fa_gidx]
             by_group[self.fa_gidx].append((index, page_tail.block))
@@ -1573,7 +1603,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             by_group[group_id].append((index, block))
         sources = [block for group in by_group for _index, block in group]
         if not sources:
-            return None
+            return self._lane_refused("no_sources")
         cpu_pool = self.cpu_block_pool
         # RAM has to keep them pinned until the copy is issued; the base class
         # takes the pin and releases it as `update_state_after_alloc` issues
@@ -1582,11 +1612,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         # An agent's return also has to leave the chat class its share of the
         # tier (G2.3's `chat_pool_fraction`): the reserve is about to be read,
         # not only written, so a burst of agent returns cannot pin it away.
+        free = cpu_pool.get_num_free_blocks() - self._kept_copies()
         need = len(sources)
-        if not self._is_chat(request):
-            need += self._chat_headroom()
-        if cpu_pool.get_num_free_blocks() - self._kept_copies() < need:
-            return None
+        if free < need:
+            return self._lane_refused("ram_pins")
+        if not self._is_chat(request) and free - self._chat_headroom() < need:
+            return self._lane_refused("chat_reserve")
         # No pin and no `_pending_cpu_hits` here: the scheduler looks every
         # waiting request up in every pass, and most of those passes cannot
         # allocate for it (`allocate_slots` comes after this call). A hit that
@@ -1628,6 +1659,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             # be a leak here.
             self._free_pending_cpu_hit(pending)
         if lane is None or num_external_tokens <= 0:
+            self._lane_refused("issue_dropped")
             self._drop_lane(request_id)
             return
         by_group = lane.slots
@@ -1662,6 +1694,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 touched.append(cpu_block)
                 groups_touched.append(group_id)
         if not gpu_ids:
+            self._lane_refused("issue_no_pairs")
             self._drop_lane(request_id)
             return
         if num_external_tokens < lane.num_tokens:
@@ -4290,6 +4323,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
     def _get_stats(self) -> SimpleCPUOffloadStats:
         stats = super().get_stats()
         current, previous = self.restore_stats, self._restore_snapshot
+        for reason, total in current.lane_outcomes.items():
+            delta = total - previous.lane_outcomes.get(reason, 0)
+            if delta > 0:
+                stats.increase_counter(
+                    TieredMetricName.LANE_OUTCOMES, delta, (reason,)
+                )
         for metric, fields in (
             (TieredMetricName.RESTORES, RESTORE_EVENT_TO_FIELD),
             (TieredMetricName.ADMISSION, ADMISSION_EVENT_TO_FIELD),
@@ -4320,7 +4359,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             stats.set_gauge(
                 TieredMetricName.RESTORE_PEAKS, getattr(current, field_name), (kind,)
             )
-        self._restore_snapshot = replace(current)
+        self._restore_snapshot = replace(
+            current, lane_outcomes=dict(current.lane_outcomes)
+        )
         for metric, counts, snapshot in (
             (
                 TieredMetricName.LOOKUPS,

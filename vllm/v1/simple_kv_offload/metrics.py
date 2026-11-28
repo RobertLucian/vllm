@@ -78,6 +78,7 @@ class TieredMetricName:
     """Metric names for TieredCPUOffloadConnector, beside SimpleCPU's."""
 
     RESTORES = "vllm:tiered_kv_restores_total"
+    LANE_OUTCOMES = "vllm:tiered_kv_lane_outcomes_total"
     RESUMES = "vllm:tiered_kv_resumes_total"
     RESUME_RECOMPUTE_TOKENS = "vllm:tiered_kv_resume_recompute_tokens_total"
     RESUMES_BY_RECOMPUTE = "vllm:tiered_kv_resumes_by_recompute_total"
@@ -399,6 +400,18 @@ class TieredCPUOffloadPromMetrics(SimpleCPUOffloadPromMetrics):
                     "pins that timed out, and restores whose request left first."
                 ),
                 ["event"],
+            ),
+            (
+                TieredMetricName.LANE_OUTCOMES,
+                _MetricType.COUNTER,
+                (
+                    "Returns that did not take the return lane, by reason: no "
+                    "resume point, a local hit, a point with no state, pieces "
+                    "already on the GPU, no free load slot, a window tail, no "
+                    "RAM room, the chat class's share, or a hit the request "
+                    "left before taking."
+                ),
+                ["reason"],
             ),
             (
                 TieredMetricName.RESUMES,
