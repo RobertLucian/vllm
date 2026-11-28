@@ -105,6 +105,12 @@ _DEBUG_RESIDENCY = os.environ.get("VLLM_SIMPLE_CPU_DEBUG") == "1"
 # what it waits for is room another request could take. There, after
 # `_STEP_PAST_STARVE_PASSES` passes in which the waiting head was refused and
 # stayed the head, a pass steps over nobody, so the head gets it to itself.
+#
+# The scheduler's own stop rules are the same shape. Speculative padding
+# (`spec_padding`) is the one left: a decode request whose padded step does
+# not fit what is left of this pass's token budget is refused, and the pass
+# goes on past it instead of ending -- like the geometry rules, it cannot use
+# those tokens, so it needs no fairness bound of its own.
 _STEP_PAST_BUDGET = 16
 _STEP_PAST_STARVE_PASSES = 8
 
@@ -1735,10 +1741,19 @@ class Scheduler(SchedulerInterface):
                             <= self.max_model_len
                         ):
                             if padded_num_tokens > request_token_budget:
-                                # Prefer to not schedule than schedule un-padded.
+                                # Prefer to not schedule than schedule
+                                # un-padded. The request needs tokens this
+                                # pass has already spent, so it cannot use
+                                # them anyway: the pass goes on past it (down
+                                # to the next request that fits its remaining
+                                # budget) rather than ending here for
+                                # everyone behind it.
                                 self.kv_cache_manager.note_refused(
                                     request, "spec_padding"
                                 )
+                                if step_past("spec_padding"):
+                                    skip_request(request_queue)
+                                    continue
                                 break
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True

@@ -155,3 +155,39 @@ def test_scheduling_the_head_clears_the_bound() -> None:
     scheduler.schedule()
     assert scheduler._head_starve_passes == 0
     assert scheduler.step_pasts[REASON] == 3
+
+
+SPEC_PADDING = "spec_padding"
+
+
+def test_a_pass_goes_on_past_spec_padding(monkeypatch) -> None:
+    """The scheduler's own stop rule (G4.3): a request whose padded step does
+    not fit what is left of the pass is refused and stepped over, like the
+    geometry rules, so the requests behind it are looked at this pass instead
+    of waiting for the next one."""
+    scheduler = make_scheduler()
+    # A first request caches a prompt; the second asks for that prompt plus
+    # one token, so its lookup leaves it one token short of done: one token
+    # to compute, padded to `1 + num_spec_tokens`.
+    shared = prompt(0, 4 * BLOCK)
+    add_request(scheduler, "warm", shared, 4)
+    scheduler.schedule()
+    add_request(scheduler, "d0", shared + [1], 4)
+    # Its padded step now needs more tokens than a pass has (the budget is
+    # `make_hybrid_scheduler`'s 256) and fits the model's length, so it is
+    # refused for `spec_padding` and nothing else.
+    monkeypatch.setattr(scheduler, "num_spec_tokens", 300)
+    behind = [f"b{i}" for i in range(3)]
+    for i, request_id in enumerate(behind):
+        add_request(scheduler, request_id, prompt(100 + i, 4 * BLOCK), 4)
+
+    output = scheduler.schedule()
+
+    # Refused once, and nothing was left behind: the pass went on.
+    assert scheduler.step_pasts[SPEC_PADDING] == 1
+    assert scheduler.step_past_left_behind[SPEC_PADDING] == 0
+    # The pass went on: the request right behind it was admitted in it
+    # (the others wait for the next pass's token budget, not for this rule).
+    assert "b0" in output.num_scheduled_tokens
+    # And the refused request keeps its place, to be retried next pass.
+    assert "d0" in {request.request_id for request in scheduler.waiting}
