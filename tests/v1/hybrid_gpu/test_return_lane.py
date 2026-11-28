@@ -87,7 +87,13 @@ def test_a_return_is_never_held_behind_a_restore(engine, record_property):
     # what G5 counts.
     assert changed.get("restore.lane_hits", 0) > 0, changed
     assert changed.get("restore.lane_lands", 0) > 0, changed
-    assert changed.get("restore.lane_admit_over_1", 0) == 0, changed
+    # A copy that lands after the pass has already been built is admitted in
+    # the next one; beyond that only queueing for room explains a step or two,
+    # and never four.
+    lands = changed.get("restore.lane_lands", 0)
+    over = changed.get("restore.lane_admit_over_1", 0)
+    assert changed.get("restore.lane_admit_over_4", 0) == 0, changed
+    assert over <= max(1, lands // 100), (over, lands, changed)
     # And its hit is the session's exact end, which is what the lane is for.
     assert not short, (
         f"{len(short)} of {len(turns)} turns resumed short of their session's "

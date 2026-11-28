@@ -250,6 +250,9 @@ class RestoreStats:
     lane_admit_0: int = 0
     lane_admit_1: int = 0
     lane_admit_over_1: int = 0
+    # Longer than any queueing for room explains: a lane hit held for the
+    # scheduler's own reasons rather than its copy's.
+    lane_admit_over_4: int = 0
     lane_short: int = 0
     lane_dropped: int = 0
     lane_aborted: int = 0
@@ -368,6 +371,7 @@ RESTORE_EVENT_TO_FIELD = {
         "lane_admit_0",
         "lane_admit_1",
         "lane_admit_over_1",
+        "lane_admit_over_4",
         "lane_short",
         "lane_dropped",
         "lane_aborted",
@@ -1498,6 +1502,14 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         finally:
             self.restore_stats.lookup_room_ns += time.perf_counter_ns() - started
 
+    def _chat_headroom(self) -> int:
+        """Blocks the chat class may still take under its share of the RAM
+        tier (`chat_pool_fraction`): the reserve a lane hit has to leave."""
+        policy = self.ram_policy
+        if policy is None:
+            return 0
+        return policy.chat_headroom()
+
     def _lane_hit(
         self, request: "Request", plan: _Plan | None, local_hit: int
     ) -> tuple[int, bool] | None:
@@ -1525,6 +1537,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         if plan.frontier is None and plan.state is None:
             return None
         if any(p.on_gpu for p in plan.pieces):
+            return None
+        limit = self.vllm_config.scheduler_config.max_num_inflight_kv_loads
+        if limit is not None and len(self._reqs_to_load) >= limit:
+            # No load slot: reporting a hit the scheduler cannot take would
+            # only cost a pin and a re-lookup next pass.
             return None
         request_id = request.request_id
         # The attention pages of the span are its chain, in index order; what
@@ -1574,7 +1591,14 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         # RAM has to keep them pinned until the copy is issued; the base class
         # takes the pin and releases it as `update_state_after_alloc` issues
         # the copies. If RAM cannot, the restore path waits for room instead.
-        if cpu_pool.get_num_free_blocks() - self._kept_copies() < len(sources):
+        #
+        # An agent's return also has to leave the chat class its share of the
+        # tier (G2.3's `chat_pool_fraction`): the reserve is about to be read,
+        # not only written, so a burst of agent returns cannot pin it away.
+        need = len(sources)
+        if not self._is_chat(request):
+            need += self._chat_headroom()
+        if cpu_pool.get_num_free_blocks() - self._kept_copies() < need:
             return None
         cpu_pool.touch(sources)
         self._pending_cpu_hits[request_id] = (
@@ -4040,8 +4064,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 self.restore_stats.lane_admit_0 += 1
             elif steps == 1:
                 self.restore_stats.lane_admit_1 += 1
-            else:
+            elif steps <= 4:
                 self.restore_stats.lane_admit_over_1 += 1
+            else:
+                self.restore_stats.lane_admit_over_4 += 1
         # Every admission, a preempted request's again too: where it resumed.
         restored = request_id in self._admitted_from_ram
         self._admitted_from_ram.discard(request_id)

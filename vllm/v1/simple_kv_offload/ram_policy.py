@@ -810,6 +810,14 @@ class RamGreedyDualSizeFrequency:
             self._unranked.add(session.key)
         return walk
 
+    def chat_headroom(self) -> int:
+        """Blocks the chat class may still take under its share of the tier.
+
+        A lane hit pins RAM sources before the scheduler admits the request,
+        so an agent's return has to leave this much free or it would eat the
+        reserve the class is meant to have."""
+        return max(0, self._chat_cap - self._chat_blocks)
+
     def _chat_usage(self) -> int:
         """The RAM blocks the chat class holds: its cap counts these, and
         nothing is reserved for it, so agents borrow whatever is left over.
