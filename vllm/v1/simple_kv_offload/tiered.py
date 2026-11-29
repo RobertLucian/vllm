@@ -360,6 +360,7 @@ LANE_OUTCOMES = (
     "chat_reserve",  # RAM has room, but not past the chat class's share
     "issue_dropped",  # the hit was taken but the request left, or 0 external
     "issue_no_pairs",  # the scheduler's blocks could not be paired with sources
+    "issue_gone",  # a source left RAM between the lookup and the allocation
 )
 
 RESTORE_EVENT_TO_FIELD = {
@@ -1670,6 +1671,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         cpu_ids: list[int] = []
         touched: list[KVCacheBlock] = []
         groups_touched: list[int] = []
+        gone = 0
         for group_id, sources in enumerate(by_group):
             if not sources or group_id >= len(ids):
                 continue
@@ -1682,17 +1684,27 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 # The source has to still be in RAM: nothing pinned it between
                 # the lookup and this allocation. Both happen inside one
                 # `schedule()`, so this is a guard against a walk evicting a
-                # block in that window, not an expected case.
-                assert (
+                # block in that window rather than an expected case -- but it is
+                # reachable under GPU pressure, and an engine crash is not an
+                # acceptable answer to it. Refuse the lane and let the restore
+                # path (which re-looks-up) serve the return.
+                if (
                     self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
                         cpu_block.block_hash
                     )
-                    is not None
-                ), f"lane source {cpu_block.block_id} left RAM before its copy"
+                    is None
+                ):
+                    gone += 1
+                    continue
                 gpu_ids.append(dests[index])
                 cpu_ids.append(cpu_block.block_id)
                 touched.append(cpu_block)
                 groups_touched.append(group_id)
+        if gone:
+            # A partial copy would resume the request on a hole: drop it whole.
+            self._lane_refused("issue_gone")
+            self._drop_lane(request_id)
+            return
         if not gpu_ids:
             self._lane_refused("issue_no_pairs")
             self._drop_lane(request_id)

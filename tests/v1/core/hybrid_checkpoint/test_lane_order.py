@@ -28,7 +28,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.request import RequestStatus
 
-from vllm.v1.simple_kv_offload.tiered import LANE_OUTCOMES
+from vllm.v1.core.block_pool import KVCacheBlock
+from vllm.v1.simple_kv_offload.tiered import LANE_OUTCOMES, _Lane
 
 from .test_tiered_cpu_tier import (
     BLOCK,
@@ -152,3 +153,27 @@ def test_the_lane_says_why_it_refused():
     # reserve and the label says so rather than lumping it in with RAM room.
     assert outcomes.get("chat_reserve", 0) > 0, outcomes
     assert "ram_pins" not in outcomes, outcomes
+
+
+def test_a_source_that_left_ram_is_a_refusal_not_a_crash():
+    """A lane source can be evicted between the lookup and the allocation.
+
+    Both happen inside one `schedule()`, so it is not an expected case -- but it
+    is a reachable one under walk pressure, and an `AssertionError` there is an
+    engine crash rather than a missed optimization. The lane refuses instead and
+    the request falls back to the restore path, which re-looks-up. CPU tests
+    never reached this before; GPU pressure is where it would first appear.
+    """
+    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
+    tier = manager(engine)
+    request = type("R", (), {"request_id": "gone"})()
+    source = KVCacheBlock(block_id=9999, block_hash=sha256(b"left-ram"))
+    tier._lanes["gone"] = _Lane(
+        num_tokens=BLOCK, frontier=BLOCK, state=BLOCK, slots=[[(0, source)]]
+    )
+    blocks = type("B", (), {"get_block_ids": lambda self: [[0]]})()
+    before = dict(tier.restore_stats.lane_outcomes)
+    tier._issue_lane(request, blocks, None, BLOCK)  # must not raise
+    after = tier.restore_stats.lane_outcomes
+    assert after.get("issue_gone", 0) == before.get("issue_gone", 0) + 1, after
+    assert "gone" not in tier._lanes
