@@ -511,3 +511,53 @@ def test_a_marginal_curve_fits_the_model_without_an_integral():
     assert fit.coefficients[0] == pytest.approx(c0, rel=1e-6)
     assert fit.coefficients[1] == pytest.approx(c1, rel=1e-6)
     assert fit.rmse_s < 1e-12
+
+
+def test_the_measured_polynomial_replaces_the_policy_model():
+    """P3: the calibration's polynomial reaches the eviction policy before the
+    first eviction, and the recurrent groups are named as zero rather than
+    silently charged attention cost."""
+    # gdsf needs a cost model; the shipped pair is what an unconfigured run has.
+    connector = tiered_cpu_connector(
+        40, ram_eviction="gdsf", prefill_cost_polynomial={"default": [*PAIR]}
+    )
+    engine = make_hybrid_scheduler(kv_transfer_config=connector, num_blocks=40)
+    # `make_hybrid_scheduler` returns the scheduler itself.
+    tier = engine.connector.scheduler_manager  # type: ignore[attr-defined]
+    assert tier.ram_policy is not None
+    measured = {"default": [1.1e-3, 8.0e-9]}
+    assert tier.set_prefill_polynomial(measured) is True
+    assert tier._costs.for_group(0).coefficients == (1.1e-3, 8.0e-9)
+    assert tier.ram_policy.cost.for_group(0).coefficients == (1.1e-3, 8.0e-9)
+    for gid in tier.mamba_gids:
+        assert tier._costs.for_group(gid).coefficients == (0.0,)
+
+
+def test_calibration_is_skipped_when_the_operator_passed_coefficients():
+    """Explicit coefficients always win: the recovery path must never be
+    overridden by a measurement."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.tiered_cpu_offload_connector import (
+        TieredCPUOffloadConnector,
+    )
+
+    def fake(**cache):
+        return SimpleNamespace(
+            _vllm_config=SimpleNamespace(cache_config=SimpleNamespace(**cache))
+        )
+
+    both = dict(prefill_cost_polynomial=None, prefill_cost_coefficients=None)
+    assert TieredCPUOffloadConnector.needs_prefill_calibration(fake(**both)) is True
+    assert (
+        TieredCPUOffloadConnector.needs_prefill_calibration(
+            fake(prefill_cost_polynomial={"default": [1e-3]}, prefill_cost_coefficients=None)
+        )
+        is False
+    )
+    assert (
+        TieredCPUOffloadConnector.needs_prefill_calibration(
+            fake(prefill_cost_polynomial=None, prefill_cost_coefficients=(1e-3, 1e-9))
+        )
+        is False
+    )

@@ -3722,6 +3722,39 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             chosen.setdefault(stretch, (k, key))
         return {key: k * self.block_size for k, key in chosen.values()}
 
+    def set_prefill_polynomial(
+        self, polynomial: Mapping[str, Sequence[float]]
+    ) -> bool:
+        """Replace the prefill cost model with one measured at startup.
+
+        The startup calibration measures the model's own prefill curve and
+        carries the fitted polynomial here before the first eviction. It only
+        runs when the operator passed no coefficients, so this cannot override a
+        deliberate configuration. Returns whether the model changed.
+        """
+        normalized: dict[str, list[float]] = {}
+        # The measurement is of the whole model's prefill, so it belongs on
+        # "default"; the recurrent groups cost almost nothing per token and are
+        # named explicitly as zero so the reader sees they were considered.
+        for gid in getattr(self, "mamba_gids", ()):
+            normalized[str(gid)] = [0.0]
+        for key, value in polynomial.items():
+            if isinstance(value, (int, float)):
+                normalized[str(key)] = [float(value)]
+            else:
+                normalized[str(key)] = [float(c) for c in value]
+        costs = costs_from_polynomial(normalized, None)
+        if costs is None:
+            return False
+        self.prefill_cost_polynomial = normalized
+        self._costs = costs
+        self._cost = costs.over(self.prefix_cacheable_group_ids)
+        policy = self.ram_policy
+        if policy is not None:
+            policy.cost = costs
+        logger.info("prefill cost model set from the startup calibration: %s", normalized)
+        return True
+
     def _hold_prefill_points(
         self, request: "Request", parent: BlockHash | None, extends_end: bool
     ) -> None:

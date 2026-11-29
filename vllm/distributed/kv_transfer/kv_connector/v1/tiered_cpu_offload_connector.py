@@ -57,10 +57,16 @@ activity; 0, off).
 """
 
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.logger import init_logger
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
+    KVConnectorRole,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
     PromMetric,
@@ -73,10 +79,24 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 from vllm.v1.simple_kv_offload.metrics import TieredCPUOffloadPromMetrics
 from vllm.v1.simple_kv_offload.tiered import TieredCPUOffloadScheduler
 
+logger = init_logger(__name__)
+
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+
+@dataclass(frozen=True)
+class PrefillCostHandshake(KVConnectorHandshakeMetadata):
+    """The prefill-cost polynomial a worker measured at startup.
+
+    Carried to the core over the connector handshake, which runs after the KV
+    cache exists (so a measurement is possible) and after the scheduler is
+    built (so the model can be replaced before the first eviction).
+    """
+
+    polynomial: dict[str, list[float]]
 
 
 class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
@@ -105,6 +125,120 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
                 f"(got {policy!r}). Its RAM policy is ram_eviction."
             )
         super().__init__(vllm_config, role, kv_cache_config)
+
+    # --- startup calibration of the prefill-cost model ------------------
+    # The ranking divides modelled prefill seconds by blocks; those seconds
+    # come from a polynomial that is flag-only, and the shipped default is
+    # measurably wrong at depth. When the operator passes no coefficients this
+    # measures the curve, fits it and carries the fit to the scheduler.
+
+    CALIBRATION_POINTS = 6
+
+    def needs_prefill_calibration(self) -> bool:
+        """Whether this run should measure its own prefill cost.
+
+        Only when the operator passed neither form of coefficients (passing one
+        is the recovery path and always wins) and the env flag is on.
+        """
+        cache_config = self._vllm_config.cache_config
+        if cache_config.prefill_cost_polynomial or cache_config.prefill_cost_coefficients:
+            logger.info("prefill cost: flag (calibration skipped)")
+            return False
+        if not envs.VLLM_PREFILL_COST_CALIBRATION:
+            logger.warning(
+                "prefill cost: shipped default (VLLM_PREFILL_COST_CALIBRATION=0, "
+                "calibration skipped) -- the shipped pair is -7/-16/-36 %% off at "
+                "4k/40k/190k"
+            )
+            return False
+        return True
+
+    def calibrate_prefill_cost(self, measure: "Callable[[int, int], float]") -> None:
+        """Measure the prefill curve and keep the fitted polynomial.
+
+        `measure(num_tokens, context_len)` returns milliseconds for a prefill of
+        `num_tokens` tokens attending to `context_len` of history. The sweep goes
+        from two blocks to the user's own `max_model_len` in geometric steps: the
+        marginal cost of a token depends on the position it attends from, and the
+        deepest point is the one a polynomial always gets wrong.
+
+        A failure raises: a fork whose ranking is fitted to a broken measurement
+        is worse than one that refuses to start. The operator's ways out are an
+        explicit `--prefill-cost-polynomial` (always wins) or
+        `VLLM_PREFILL_COST_CALIBRATION=0`.
+        """
+        import time as _time
+
+        from vllm.v1.core.hybrid_checkpoint.cost import fit_prefill_cost
+
+        scheduler_config = self._vllm_config.scheduler_config
+        model_config = self._vllm_config.model_config
+        block = max(1, int(self._vllm_config.cache_config.block_size))
+        max_len = int(model_config.max_model_len)
+        budget = int(scheduler_config.max_num_batched_tokens or 0) or block * 16
+        chunk = max(block, min(budget // 2, block * 4, max_len))
+        depths: list[int] = []
+        depth = min(max_len, max(block * 2, chunk * 2))
+        while True:
+            depths.append(depth)
+            if depth >= max_len or len(depths) >= self.CALIBRATION_POINTS:
+                break
+            depth = min(max_len, max(depth + block, int(depth * 1.8)))
+        points: list[tuple[int, float]] = []
+        began = _time.perf_counter()
+        for depth in depths:
+            context = max(0, depth - chunk)
+            try:
+                ms = float(measure(chunk, context))
+            except Exception as exc:  # noqa: BLE001 - turned into a refusal
+                raise RuntimeError(
+                    "prefill cost calibration failed at "
+                    f"{depth} tokens of context ({exc!r}). Measured so far: "
+                    f"{[(d, round(t * 1e3, 1)) for d, t in points]} ms. Pass "
+                    "--prefill-cost-polynomial explicitly, or set "
+                    "VLLM_PREFILL_COST_CALIBRATION=0 to accept the shipped "
+                    "default knowingly."
+                ) from exc
+            if ms <= 0:
+                raise RuntimeError(
+                    f"prefill cost calibration measured {ms} ms at {depth} tokens; "
+                    "timing is broken. Pass --prefill-cost-polynomial explicitly."
+                )
+            points.append((depth, ms / 1e3 / chunk))
+        try:
+            fit = fit_prefill_cost(points, marginal=True)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"prefill cost calibration could not fit the measured curve: {exc}. "
+                f"Points: {[(d, round(t * 1e6, 2)) for d, t in points]} us/token. "
+                "Pass --prefill-cost-polynomial explicitly, or set "
+                "VLLM_PREFILL_COST_CALIBRATION=0."
+            ) from exc
+        self._calibrated = PrefillCostHandshake(
+            polynomial={k: [float(c) for c in v] for k, v in fit.polynomial().items()}
+        )
+        logger.info(
+            "\n%s",
+            fit.report(elapsed_s=_time.perf_counter() - began),
+        )
+
+    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
+        """Hand the fitted polynomial to the core (None when nothing was fitted)."""
+        metadata = getattr(self, "_calibrated", None)
+        if metadata is None:
+            return None
+        return metadata
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        super().set_xfer_handshake_metadata_pp_aware(metadata)
+        manager = getattr(self, "scheduler_manager", None)
+        if manager is None:
+            return
+        for value in (metadata or {}).values():
+            if isinstance(value, PrefillCostHandshake):
+                manager.set_prefill_polynomial(value.polynomial)
 
     def _scheduler_manager_kwargs(self, extra_config: dict[str, Any]) -> dict[str, Any]:
         coefficients = extra_config.get("prefill_cost_coefficients")

@@ -659,6 +659,12 @@ removed_environment_variables: dict[str, str] = {
 }
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # Measure the prefill-cost polynomial at startup when the operator passed
+    # no coefficients (`TieredCPUOffloadConnector` only). 0 accepts the shipped
+    # default knowingly.
+    "VLLM_PREFILL_COST_CALIBRATION": lambda: bool(
+        int(os.getenv("VLLM_PREFILL_COST_CALIBRATION", "1"))
+    ),
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]
