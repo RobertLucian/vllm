@@ -3164,6 +3164,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self, scheduler_output: "SchedulerOutput"
     ) -> SimpleCPUOffloadMetadata:
         self._advance_chunked()
+        self._release_adopted_lanes(scheduler_output)
         meta = super().build_connector_meta(scheduler_output)
         self._report_losses()
         self._apply_prunes()
@@ -3198,6 +3199,25 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             self._lane_events[event] = set(shared)
         self._unsent = []
         return meta
+
+    def _release_adopted_lanes(self, scheduler_output: "SchedulerOutput") -> None:
+        """Drop a landed lane once its request has been scheduled.
+
+        `observe_admission` is not a seam we can rely on for a lane hit: the pass
+        that finally schedules one runs with `num_computed_tokens` already at the
+        hit length, so `did_prefix_cache_lookup` is false and the hook never
+        fires. The scheduler's own output is the honest signal -- if the request
+        is scheduled this pass, the copy was consumed. Without this every lane
+        copy was counted `lane_aborted` (9 of 9 in window `d4`) whether it was
+        used or not."""
+        if not self._lane_adopts:
+            return
+        scheduled = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        cached = scheduler_output.scheduled_cached_reqs
+        scheduled.update(getattr(cached, "req_ids", ()))
+        for request_id in list(self._lane_adopts):
+            if request_id in scheduled:
+                self._lane_adopts.pop(request_id, None)
 
     def _lane_landed(self, request_id: str) -> None:
         """A lane hit's copy has landed: adopt the point's state again, and

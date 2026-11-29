@@ -1905,6 +1905,10 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks = (
                         self._inflight_prefill_reserved_blocks()
                         + self._spec_decode_step_blocks
+                        # A return holding a positive hit gets its slice: it is
+                        # waiting on a copy already planned, so letting a long
+                        # prefill chunk take its blocks costs a whole re-read.
+                        + self._armed_return_reserved_blocks()
                     )
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -4111,6 +4115,13 @@ class Scheduler(SchedulerInterface):
             if stage is not None:
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
+
+    def _armed_return_reserved_blocks(self) -> int:
+        """Blocks the connector's armed returns still need (see D7)."""
+        if self.connector is None:
+            return 0
+        hook = getattr(self.connector, "armed_return_blocks", None)
+        return hook() if hook is not None else 0
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
