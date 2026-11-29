@@ -48,8 +48,13 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.logger import init_logger
-from vllm.v1.core.hybrid_checkpoint.cost import PrefillCostModel, costs_from_polynomial
+from vllm.v1.core.hybrid_checkpoint.cost import (
+    SHIPPED_PAIR,
+    PrefillCostModel,
+    costs_from_polynomial,
+)
 from vllm.v1.core.hybrid_checkpoint.frontier import _SUFFIX
 from vllm.v1.core.hybrid_checkpoint.keys import frontier_key
 from vllm.v1.core.kv_cache_utils import (
@@ -989,9 +994,24 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self.ram_policy: RamGreedyDualSizeFrequency | None = None
         if ram_eviction == "gdsf":
             if self._costs is None:
-                raise ValueError(
-                    "ram_eviction='gdsf' needs prefill_cost_coefficients [D, E] "
-                    "or prefill_cost_polynomial"
+                # No coefficients configured: either the startup calibration will
+                # measure them (`VLLM_PREFILL_COST_CALIBRATION`, carried over the
+                # connector handshake before the first eviction) or this is a
+                # mistake. Start on the shipped pair, which the calibration
+                # replaces; the operator who wants no measurement passes
+                # coefficients explicitly.
+                if not envs.VLLM_PREFILL_COST_CALIBRATION:
+                    raise ValueError(
+                        "ram_eviction='gdsf' needs prefill_cost_coefficients [D, E] "
+                        "or prefill_cost_polynomial"
+                    )
+                self._costs = costs_from_polynomial(
+                    {"default": [*SHIPPED_PAIR]}, None
+                )
+                logger.warning(
+                    "prefill cost: shipped default until the startup calibration "
+                    "replaces it (%s)",
+                    list(SHIPPED_PAIR),
                 )
             self.ram_policy = RamGreedyDualSizeFrequency(
                 self.cpu_block_pool,

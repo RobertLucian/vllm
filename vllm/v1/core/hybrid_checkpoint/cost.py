@@ -8,6 +8,10 @@ from dataclasses import dataclass
 # A marginal cost at most quadratic in the token's position, i.e. c0, c1[, c2].
 MAX_DEGREE = 2
 
+# The pair the connector shipped with, and what an unconfigured run uses until
+# the startup calibration replaces it. Documented in `vllm/config/cache.py`.
+SHIPPED_PAIR = (7.4893e-04, 6.4382e-04)
+
 
 @dataclass(frozen=True, slots=True)
 class PrefillCostModel:
