@@ -864,6 +864,17 @@ class Worker(WorkerBase):
             return None
 
         connector = get_kv_transfer_group()
+        # A connector that ranks by modelled prefill cost can measure that cost
+        # here: the KV cache is allocated, CUDA graphs are captured, and this
+        # runs before the core's first scheduling pass. Only connectors that
+        # ask for it (`needs_prefill_calibration`, which is False when the
+        # operator passed coefficients) pay for it.
+        calibrate = getattr(connector, "calibrate_prefill_cost", None)
+        needs = getattr(connector, "needs_prefill_calibration", None)
+        if calibrate is not None and needs is not None and needs():
+            measure = getattr(self.model_runner, "measure_prefill_ms", None)
+            if measure is not None:
+                calibrate(measure)
         # Return None for connectors that don't need to exchange handshake
         # metadata across workers.
         if (metadata := connector.get_handshake_metadata()) is None:

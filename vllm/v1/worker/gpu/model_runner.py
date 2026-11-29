@@ -1091,6 +1091,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
+    @torch.inference_mode()
+    def measure_prefill_ms(self, num_tokens: int, context_len: int) -> float:
+        """Milliseconds to prefill `num_tokens` new tokens at `context_len` of history.
+
+        Used by the startup prefill-cost calibration: the marginal cost of a
+        token depends on the position it attends from, so the measurement sweeps
+        the *context* while keeping the batch small (`_dummy_run` asserts the
+        batch fits `max_num_batched_tokens`, and a 190k prefill does not).
+        A warm pass runs first -- the first call pays kernel autotune, which is
+        not prefill -- and the best of two timed passes is returned, because a
+        timing can be spoiled by something else on the device but never made
+        faster. The connector is disabled for dummy runs by `_dummy_run`, so
+        nothing of this reaches the KV tiers.
+        """
+        n = max(1, min(num_tokens, self.max_num_tokens))
+        context = max(0, int(context_len))
+
+        def run() -> None:
+            self._dummy_run(n, context_len=context)
+            torch.accelerator.synchronize()
+
+        run()
+        best = float("inf")
+        for _ in range(2):
+            if current_platform.is_cuda_alike():
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                run()
+                end.record()
+                torch.accelerator.synchronize()
+                elapsed = start.elapsed_time(end)
+            else:  # pragma: no cover - the calibration is GPU-only
+                began = time.perf_counter()
+                run()
+                elapsed = (time.perf_counter() - began) * 1e3
+            best = min(best, elapsed)
+        return float(best)
+
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(

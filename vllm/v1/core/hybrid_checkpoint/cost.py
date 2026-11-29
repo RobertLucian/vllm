@@ -327,6 +327,7 @@ def fit_prefill_cost(
     points: Iterable[tuple[int, float]],
     allow_quadratic: bool = True,
     quadratic_margin: float = 0.02,
+    marginal: bool = False,
 ) -> PrefillFit:
     """Least-squares fit of `PrefillCostModel` to measured prefill times.
 
@@ -336,6 +337,12 @@ def fit_prefill_cost(
     The quadratic term is kept only if it cuts the RMSE by more than
     `quadratic_margin`, so a genuinely linear curve does not grow spurious
     curvature.
+
+    `marginal=True` reads the points as `(position, seconds per token)` at that
+    position instead -- which is what a forward pass can measure directly, since
+    a run of `N` new tokens costs a marginal rate at the context it attends to.
+    The design matrix is then `(1, p, p**2)` and the fitted coefficients are
+    already the model's `c0, c1[, c2]`, with no integral in between.
 
     Raises `ValueError` when the curve cannot be fitted -- fewer than three
     points, a non-positive depth, a time that falls as the depth grows, or
@@ -359,7 +366,10 @@ def fit_prefill_cost(
             )
 
     def solve(columns: int) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        basis = [[d, d**2 / 2.0, d**3 / 3.0][:columns] for d in depths]
+        if marginal:
+            basis = [[1.0, float(d), float(d) ** 2][:columns] for d in depths]
+        else:
+            basis = [[d, d**2 / 2.0, d**3 / 3.0][:columns] for d in depths]
         ata = [[0.0] * columns for _ in range(columns)]
         atb = [0.0] * columns
         for row, y in zip(basis, measured):

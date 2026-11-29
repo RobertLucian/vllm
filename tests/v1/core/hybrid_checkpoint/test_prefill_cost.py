@@ -499,3 +499,15 @@ def test_the_printed_block_round_trips_into_the_flag():
     costs = costs_from_polynomial({"default": polynomial["default"]})
     assert costs is not None
     assert costs.for_group(0).coefficients == tuple(polynomial["default"])
+
+
+def test_a_marginal_curve_fits_the_model_without_an_integral():
+    """A forward pass measures a *rate*: N new tokens attending to a context of
+    p cost a per-token time at p. Fitting `(1, p)` recovers the model's `c0, c1`
+    directly, which is what the calibration sweeps."""
+    c0, c1 = 7.4893e-04, 6.4382e-09
+    points = [(p, c0 + c1 * p) for p in DEPTHS]
+    fit = fit_prefill_cost(points, marginal=True)
+    assert fit.coefficients[0] == pytest.approx(c0, rel=1e-6)
+    assert fit.coefficients[1] == pytest.approx(c1, rel=1e-6)
+    assert fit.rmse_s < 1e-12
