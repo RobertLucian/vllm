@@ -104,6 +104,10 @@ class TieredMetricName:
     LADDER = "vllm:tiered_kv_ladder_total"
     RESUMES_BY_POINT = "vllm:tiered_kv_resumes_by_point_total"
     UNCOPIED_EVICTIONS = "vllm:tiered_kv_uncopied_evictions_total"
+    # The chat class's share of the RAM tier, and whether it is over it.
+    CHAT_BLOCKS = "vllm:tiered_kv_chat_blocks"
+    CHAT_OVER = "vllm:tiered_kv_chat_over"
+    MASKED_DEMOTIONS = "vllm:tiered_kv_masked_demotions_total"
 
 
 class _MetricType:
@@ -615,6 +619,35 @@ class TieredCPUOffloadPromMetrics(SimpleCPUOffloadPromMetrics):
                     "GPU holds their tail), pages and states."
                 ),
                 ["kind"],
+            ),
+            (
+                TieredMetricName.CHAT_BLOCKS,
+                _MetricType.GAUGE,
+                (
+                    "RAM blocks the chat class holds (priority <= 0). Its cap is "
+                    "chat_pool_fraction x GPU blocks; under the cap nothing is "
+                    "reserved, so agents borrow whatever it does not use."
+                ),
+                [],
+            ),
+            (
+                TieredMetricName.CHAT_OVER,
+                _MetricType.GAUGE,
+                (
+                    "1 while the chat class holds more than its share of the "
+                    "tier (its oldest turns are then evicted first), 0 while "
+                    "under it."
+                ),
+                [],
+            ),
+            (
+                TieredMetricName.MASKED_DEMOTIONS,
+                _MetricType.COUNTER,
+                (
+                    "Demotions the chat reserve held back: a session that would "
+                    "have been demoted but sits inside the class's share."
+                ),
+                [],
             ),
             (
                 TieredMetricName.LADDER,

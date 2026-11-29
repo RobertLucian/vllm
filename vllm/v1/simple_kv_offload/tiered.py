@@ -790,6 +790,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._summary_landed: Counter[str] = Counter()
         self._summary_spill = (0, 0, 0, 0)
         self._summary_held_allocations = 0
+        self._masked_published = 0
         self._spill_ns_snapshot = (0, 0)
         # A session's checkpoint ladder (`_ladder`): its first rung this many
         # blocks back from its end, each further one twice as far, by session
@@ -4552,4 +4553,17 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         )
         for kind, count in zip(("page", "state"), self.unranked_ram_blocks):
             stats.set_gauge(TieredMetricName.RAM_UNRANKED_BLOCKS, count, (kind,))
+        if policy is not None:
+            # The chat class's footprint, so "did chats take capacity from
+            # coding sessions" is measurable instead of argued. `chat_headroom`
+            # alone was never enough: it only says what the lane would refuse.
+            stats.set_gauge(TieredMetricName.CHAT_BLOCKS, policy.chat_blocks(), ())
+            stats.set_gauge(
+                TieredMetricName.CHAT_OVER, 1 if policy.chat_over() else 0, ()
+            )
+        masked = self.lazy_spill_stats.masked_demotions
+        stats.increase_counter(
+            TieredMetricName.MASKED_DEMOTIONS, masked - self._masked_published, ()
+        )
+        self._masked_published = masked
         return stats

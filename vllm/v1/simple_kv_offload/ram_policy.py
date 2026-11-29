@@ -810,6 +810,15 @@ class RamGreedyDualSizeFrequency:
             self._unranked.add(session.key)
         return walk
 
+    def chat_blocks(self) -> int:
+        """RAM blocks the chat class holds. Read-only; `_chat_usage` recomputes
+        the same number once per eviction and this must not perturb it."""
+        return self._chat_usage()
+
+    def chat_over(self) -> bool:
+        """Whether the class holds more than its share of the tier."""
+        return self._chat_blocks > self._chat_cap
+
     def chat_headroom(self) -> int:
         """Blocks the chat class may still take under its share of the tier.
 

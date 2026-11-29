@@ -1025,3 +1025,32 @@ def test_a_resume_at_another_conversations_state_marks_a_junction():
     unit = engine.scheduler.hash_block_size
     assert engine.requests["s2"].block_hashes[resumed // unit - 1] in tier._junctions
     assert_nothing_lost(engine)
+
+
+def test_the_chat_class_reports_its_footprint():
+    """The chat class's share of the RAM tier is exported, not argued.
+
+    Until C4 nothing said how many blocks the class held: `chat_headroom()` only
+    reported what the lane would refuse, and that was 0 refusals in two windows
+    (d4, d9), which answered nothing. The gauges make "did chats take capacity
+    from coding sessions" a number instead of a story.
+    """
+    import inspect
+
+    from vllm.v1.simple_kv_offload.metrics import TieredMetricName
+    from vllm.v1.simple_kv_offload.tiered import TieredCPUOffloadScheduler
+
+    source = inspect.getsource(TieredCPUOffloadScheduler._get_stats)
+    for name in ("CHAT_BLOCKS", "CHAT_OVER", "MASKED_DEMOTIONS"):
+        assert getattr(TieredMetricName, name).startswith("vllm:tiered_kv_"), name
+        assert f"TieredMetricName.{name}" in source, name
+
+    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
+    tier = manager(engine)
+    policy = tier.ram_policy
+    assert policy is not None
+    # Under the cap is not over it, and reading the footprint must not perturb
+    # the per-eviction bookkeeping it shares with the walk.
+    assert policy.chat_blocks() == 0
+    assert policy.chat_over() is False
+    assert policy.chat_blocks() == 0
