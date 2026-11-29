@@ -249,3 +249,181 @@ def costs_from_polynomial(
             )
         )
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class PrefillFit:
+    """A measured prefill curve and the polynomial fitted to it.
+
+    The model is `PrefillCostModel`'s: a prefill of `p` tokens costs
+    `c0*p + c1*p**2/2 + c2*p**3/3` seconds, so the design matrix is
+    `(p, p**2/2, p**3/3)` and the fit goes through the origin (zero tokens cost
+    zero seconds). `report()` is what the startup calibration prints; pasting
+    its command into the next run's `--prefill-cost-polynomial` reproduces the
+    same model, which is what makes an automatic fit auditable.
+    """
+
+    depths: tuple[int, ...]
+    measured_s: tuple[float, ...]
+    predicted_s: tuple[float, ...]
+    coefficients: tuple[float, ...]
+    rmse_s: float
+    r2: float
+
+    def polynomial(
+        self, recurrent_groups: tuple[int, ...] = ()
+    ) -> dict[str, list[float]]:
+        """The `--prefill-cost-polynomial` this fit corresponds to.
+
+        The measurement is of the whole model's prefill, so the total goes on
+        `"default"`; groups with no attention cost get `[0.0]`, so an operator
+        can see they were considered rather than forgotten.
+        """
+        out: dict[str, list[float]] = {"default": [float(c) for c in self.coefficients]}
+        for group_id in recurrent_groups:
+            out[str(group_id)] = [0.0]
+        return out
+
+    def worst_error(self) -> float:
+        """Largest relative error of any measured point, in percent."""
+        return max(
+            abs((p - m) / m) * 100.0
+            for m, p in zip(self.measured_s, self.predicted_s)
+            if m
+        )
+
+    def report(
+        self, elapsed_s: float | None = None, recurrent_groups: tuple[int, ...] = ()
+    ) -> str:
+        lines = [
+            "prefill cost calibration: fitted on the whole model's prefill "
+            f"({len(self.depths)} points"
+            + (f", {elapsed_s:.1f} s" if elapsed_s is not None else "")
+            + ")",
+            f"  {'depth':>9}  {'measured':>10}  {'predicted':>10}  {'error':>8}",
+        ]
+        for depth, measured, predicted in zip(
+            self.depths, self.measured_s, self.predicted_s
+        ):
+            error = (predicted - measured) / measured * 100.0 if measured else 0.0
+            lines.append(
+                f"  {depth:>9}  {measured * 1e3:>8.1f}ms  "
+                f"{predicted * 1e3:>8.1f}ms  {error:>+7.1f}%"
+            )
+        lines.append(
+            f"  RMSE {self.rmse_s * 1e3:.1f}ms, R^2 {self.r2:.4f}, "
+            f"worst point {self.worst_error():.1f}%"
+        )
+        body = ", ".join(
+            f'"{key}": {[float(c) for c in value]}'
+            for key, value in self.polynomial(recurrent_groups).items()
+        )
+        lines.append("  pin it next run with:")
+        lines.append(f"    --prefill-cost-polynomial '{{{body}}}'")
+        return "\n".join(lines)
+
+
+def fit_prefill_cost(
+    points: Iterable[tuple[int, float]],
+    allow_quadratic: bool = True,
+    quadratic_margin: float = 0.02,
+) -> PrefillFit:
+    """Least-squares fit of `PrefillCostModel` to measured prefill times.
+
+    `points` are `(depth_in_tokens, seconds_for_a_prefill_of_that_depth)`. The
+    fit goes through the origin and the coefficients are kept non-negative (the
+    model refuses a negative one, and a negative marginal cost is meaningless).
+    The quadratic term is kept only if it cuts the RMSE by more than
+    `quadratic_margin`, so a genuinely linear curve does not grow spurious
+    curvature.
+
+    Raises `ValueError` when the curve cannot be fitted -- fewer than three
+    points, a non-positive depth, a time that falls as the depth grows, or
+    singular normal equations -- because the caller turns that into a refusal
+    to start rather than a silently wrong ranking.
+    """
+    data = sorted(points)
+    if len(data) < 3:
+        raise ValueError(
+            f"a prefill cost fit needs at least three depths, got {len(data)}"
+        )
+    depths = tuple(int(d) for d, _ in data)
+    measured = tuple(float(t) for _, t in data)
+    if any(d <= 0 for d in depths):
+        raise ValueError(f"prefill depths must be positive, got {depths}")
+    for (d0, t0), (d1, t1) in zip(data, data[1:]):
+        if t1 < t0:
+            raise ValueError(
+                "prefill time fell as the depth grew: "
+                f"{t0 * 1e3:.1f}ms at {d0} then {t1 * 1e3:.1f}ms at {d1}"
+            )
+
+    def solve(columns: int) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        basis = [[d, d**2 / 2.0, d**3 / 3.0][:columns] for d in depths]
+        ata = [[0.0] * columns for _ in range(columns)]
+        atb = [0.0] * columns
+        for row, y in zip(basis, measured):
+            for i in range(columns):
+                atb[i] += row[i] * y
+                for j in range(columns):
+                    ata[i][j] += row[i] * row[j]
+        m = [row[:] + [atb[i]] for i, row in enumerate(ata)]
+        for col in range(columns):
+            pivot = max(range(col, columns), key=lambda r: abs(m[r][col]))
+            if abs(m[pivot][col]) < 1e-18:
+                raise ValueError(
+                    "the measured depths cannot separate the coefficients "
+                    f"(singular normal equations at column {col})"
+                )
+            m[col], m[pivot] = m[pivot], m[col]
+            for row in range(col + 1, columns):
+                factor = m[row][col] / m[col][col]
+                for k in range(col, columns + 1):
+                    m[row][k] -= factor * m[col][k]
+        coef = [0.0] * columns
+        for row in range(columns - 1, -1, -1):
+            total = m[row][columns] - sum(
+                m[row][k] * coef[k] for k in range(row + 1, columns)
+            )
+            coef[row] = total / m[row][row]
+        predicted = tuple(sum(c * b for c, b in zip(coef, row)) for row in basis)
+        return tuple(coef), predicted
+
+    def stats(predicted: tuple[float, ...]) -> tuple[float, float]:
+        n = len(measured)
+        rmse = (sum((p - m) ** 2 for p, m in zip(predicted, measured)) / n) ** 0.5
+        mean = sum(measured) / n
+        ss_tot = sum((m - mean) ** 2 for m in measured)
+        ss_res = sum((p - m) ** 2 for p, m in zip(predicted, measured))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+        return rmse, r2
+
+    linear = solve(1)
+    coef, predicted = linear
+    if allow_quadratic:
+        try:
+            quad = solve(2)
+        except ValueError:
+            quad = None
+        if quad is not None:
+            rmse_lin, _ = stats(linear[1])
+            rmse_quad, _ = stats(quad[1])
+            if rmse_lin > 0 and rmse_quad < rmse_lin * (1.0 - quadratic_margin):
+                if all(c >= 0 for c in quad[0]):
+                    coef, predicted = quad
+    if any(c < 0 for c in coef):
+        coef, predicted = linear
+        if any(c < 0 for c in coef):
+            raise ValueError(
+                "the fit produced a negative cost coefficient "
+                f"({coef}); the measured curve is not a cost model"
+            )
+    rmse, r2 = stats(predicted)
+    return PrefillFit(
+        depths=depths,
+        measured_s=measured,
+        predicted_s=predicted,
+        coefficients=tuple(float(c) for c in coef),
+        rmse_s=float(rmse),
+        r2=float(r2),
+    )

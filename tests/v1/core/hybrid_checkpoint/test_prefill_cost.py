@@ -23,6 +23,7 @@ from vllm.v1.core.hybrid_checkpoint.cost import (
     PrefillCostModel,
     PrefillCosts,
     costs_from_polynomial,
+    fit_prefill_cost,
 )
 
 # Production's fitted pair, and a depth slope steeper than the linear model.
@@ -419,3 +420,82 @@ def test_the_polynomial_reaches_the_ram_policy() -> None:
     assert cost.seconds(groups, 0, 1600) == pytest.approx(
         3e-05 * 1600 + 2e-05 * 1600 * len(others)
     )
+
+
+# --- startup calibration (plan: prefill-cost-calibration, P1) -----------------
+
+DEPTHS = (4_000, 12_000, 40_000, 100_000, 190_000)
+
+
+def _curve(c0: float, c1: float) -> list[tuple[int, float]]:
+    """A curve in the model's own units: `c0*p + c1*p**2/2` seconds, i.e. the
+    integral `PrefillCostModel` defines (the `c1 = e/1e5` of `from_pair`)."""
+    return [(d, c0 * d + c1 * d * d / 2.0) for d in DEPTHS]
+
+
+def test_a_linear_curve_fits_its_own_coefficients():
+    """The fit must recover what the model can represent, or the default it
+    replaces is better than the measurement."""
+    fit = fit_prefill_cost(_curve(7.4893e-04, 6.4382e-09))
+    assert fit.coefficients[0] == pytest.approx(7.4893e-04, rel=1e-6)
+    assert len(fit.coefficients) == 2
+    assert fit.coefficients[1] == pytest.approx(6.4382e-09, rel=1e-6)
+    assert fit.rmse_s < 1e-9
+    assert fit.r2 == pytest.approx(1.0, abs=1e-9)
+
+
+def test_noise_does_not_buy_a_quadratic():
+    """A genuinely linear curve with measurement noise must not grow
+    curvature: the extra term only stays if it earns its place."""
+    noisy = [
+        (d, t * (1.0 + 0.01 * (1 if i % 2 else -1)))
+        for i, (d, t) in enumerate(_curve(7.4893e-04, 0.0))
+    ]
+    fit = fit_prefill_cost(noisy)
+    # One or two terms, but never a curvature the curve does not have.
+    assert len(fit.coefficients) <= 2
+    assert fit.worst_error() < 3.0
+    assert fit.r2 > 0.999
+
+
+def test_a_curve_that_saturates_is_fitted_as_what_it_is():
+    """A concave (attention-saturating) curve is still monotonic, so it is
+    fitted rather than refused -- with honest residuals, which are the
+    operator's evidence that the model is only an approximation."""
+    saturating = [(d, 2.0e-3 * d**0.85) for d in DEPTHS]
+    fit = fit_prefill_cost(saturating)
+    assert all(c >= 0 for c in fit.coefficients)
+    assert fit.rmse_s > 0
+    assert "RMSE" in fit.report()
+
+
+def test_a_curve_that_falls_is_refused():
+    """Prefill cost cannot fall with depth. A measurement that does is noise or
+    a broken timing, and fitting it would put a wrong slope under the ranking."""
+    points = [(4_000, 0.05), (40_000, 0.30), (100_000, 0.20)]
+    with pytest.raises(ValueError, match="fell as the depth grew"):
+        fit_prefill_cost(points)
+
+
+def test_too_few_points_is_refused():
+    with pytest.raises(ValueError, match="at least three depths"):
+        fit_prefill_cost([(4_000, 0.01), (40_000, 0.02)])
+
+
+def test_the_printed_block_round_trips_into_the_flag():
+    """The whole point of printing is that the next run can pin the fit, so the
+    command must reproduce the same model."""
+    import json
+    import re
+
+    fit = fit_prefill_cost(_curve(7.4893e-04, 6.4382e-09))
+    report = fit.report(elapsed_s=2.5, recurrent_groups=(1, 2))
+    match = re.search(r"--prefill-cost-polynomial '(\{.*\})'", report)
+    assert match, report
+    polynomial = json.loads(match.group(1))
+    assert polynomial["default"] == [float(c) for c in fit.coefficients]
+    assert polynomial["1"] == [0.0] and polynomial["2"] == [0.0]
+    # The total is what is applied; the recurrent groups carry explicit zeros.
+    costs = costs_from_polynomial({"default": polynomial["default"]})
+    assert costs is not None
+    assert costs.for_group(0).coefficients == tuple(polynomial["default"])
