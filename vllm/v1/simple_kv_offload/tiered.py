@@ -257,6 +257,7 @@ class RestoreStats:
     lane_short: int = 0
     lane_dropped: int = 0
     lane_aborted: int = 0
+    lane_unpublishable: int = 0
     # The fields below are exported as `ADMISSION_EVENT_TO_FIELD` events,
     # `SEARCH_EVENT_TO_FIELD` events, `SCHEDULER_PART_TO_FIELD` seconds and
     # `PEAK_KIND_TO_FIELD` gauges.
@@ -393,6 +394,7 @@ RESTORE_EVENT_TO_FIELD = {
         "lane_short",
         "lane_dropped",
         "lane_aborted",
+        "lane_unpublishable",
     )
 }
 # `vllm:tiered_kv_admission_total{event}`: how waiting requests got room.
@@ -662,6 +664,8 @@ class _Lane:
     # The step its copy landed in, so the admission can be timed: a lane's
     # whole point is that the request is admitted in that pass.
     landed_step: int = -1
+    # Its point has been offered to the checkpoint graph (`_publish_lanes`).
+    publishes: bool = False
 
 
 @dataclass
@@ -3176,6 +3180,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self, scheduler_output: "SchedulerOutput"
     ) -> SimpleCPUOffloadMetadata:
         self._advance_chunked()
+        self._publish_lanes()
         self._release_adopted_lanes(scheduler_output)
         meta = super().build_connector_meta(scheduler_output)
         self._report_losses()
@@ -3230,6 +3235,52 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         for request_id in list(self._lane_adopts):
             if request_id in scheduled:
                 self._lane_adopts.pop(request_id, None)
+
+    def _publish_lanes(self) -> None:
+        """Publish a landed lane hit's point, when the point is immutable.
+
+        The publish has to happen after the scheduler caches the blocks a load
+        filled and before the forward pass reads them, which is
+        `_build_connector_meta`. `observe_admission` never fires for an async
+        hit: the pass that finally schedules one runs with `num_computed_tokens`
+        already at the hit length, so `did_prefix_cache_lookup` is false.
+
+        Only a **block-aligned** point is published. A point inside a block
+        shares that block with the tokens the request is about to generate, so
+        publishing it would claim a state the request is about to overwrite --
+        the CPU harness catches exactly that (state read at a position the block
+        no longer holds). In-block points are counted (`lane_unpublishable`) and
+        keep being *served* by the lane; making them durable needs the point's
+        block claimed against the request's own writes, which is not this step."""
+        if not self._lane_adopts:
+            return
+        block_size = self.block_size
+        stats = self.restore_stats
+        for request_id, lane in list(self._lane_adopts.items()):
+            if lane.publishes:
+                continue
+            lane.publishes = True
+            steps = self._step - lane.landed_step if lane.landed_step >= 0 else 0
+            if steps <= 0:
+                stats.lane_admit_0 += 1
+            elif steps == 1:
+                stats.lane_admit_1 += 1
+            elif steps <= 4:
+                stats.lane_admit_over_1 += 1
+            else:
+                stats.lane_admit_over_4 += 1
+            unit = lane.frontier
+            if unit is None:
+                stats.lane_unpublishable += 1
+                continue
+            if unit.num_tokens % block_size:
+                # Inside a block: the request writes that block's state on.
+                stats.lane_unpublishable += 1
+                continue
+            blocks: dict[int, KVCacheBlock] = {}
+            for group_id, gpu_block, _cpu_block in lane.pairs:
+                blocks.setdefault(group_id, gpu_block)
+            self._register_point(unit, lane.state, blocks or None)
 
     def _lane_landed(self, request_id: str) -> None:
         """A lane hit's copy has landed: adopt the point's state again, and
@@ -4117,25 +4168,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         """Record how many tokens the admitted request recomputes that a
         finished request had already processed, by the tier it resumed from."""
         request_id = request.request_id
-        lane = self._lane_adopts.pop(request_id, None)
-        if lane is not None:
-            # A lane hit's blocks are the request's own, and the scheduler has
-            # just cached them under its page hashes: the point's checkpoint
-            # keys go on as their secondary keys, the only order that does not
-            # fight `cache_full_blocks`.
-            blocks: dict[int, KVCacheBlock] = {}
-            for group_id, gpu_block, _cpu_block in lane.pairs:
-                blocks.setdefault(group_id, gpu_block)
-            self._register_point(lane.frontier, lane.state, blocks or None)
-            steps = self._step - lane.landed_step if lane.landed_step >= 0 else 0
-            if steps <= 0:
-                self.restore_stats.lane_admit_0 += 1
-            elif steps == 1:
-                self.restore_stats.lane_admit_1 += 1
-            elif steps <= 4:
-                self.restore_stats.lane_admit_over_1 += 1
-            else:
-                self.restore_stats.lane_admit_over_4 += 1
+        # The lane's publication and its admit-step buckets live in
+        # `_publish_lanes`: this hook does not fire for an async hit.
+        self._lane_adopts.pop(request_id, None)
         # Every admission, a preempted request's again too: where it resumed.
         restored = request_id in self._admitted_from_ram
         self._admitted_from_ram.discard(request_id)

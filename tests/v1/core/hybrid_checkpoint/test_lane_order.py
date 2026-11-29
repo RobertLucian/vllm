@@ -177,3 +177,44 @@ def test_a_source_that_left_ram_is_a_refusal_not_a_crash():
     after = tier.restore_stats.lane_outcomes
     assert after.get("issue_gone", 0) == before.get("issue_gone", 0) + 1, after
     assert "gone" not in tier._lanes
+
+
+def test_a_lane_point_is_published_only_on_a_block_boundary(monkeypatch):
+    """A landed lane hit publishes its point to the checkpoint graph -- but only
+    when the point sits on a block boundary.
+
+    An in-block point shares its block with the tokens the request is about to
+    generate, so publishing it claims a state the request overwrites (the CPU
+    harness catches exactly that as a read at a position the block no longer
+    holds). Those hits keep being served by the lane and are counted
+    `lane_unpublishable` instead of silently vanishing.
+    """
+    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
+    tier = manager(engine)
+    published: list[int] = []
+    monkeypatch.setattr(
+        tier,
+        "_register_point",
+        lambda unit, state, blocks=None: published.append(unit.num_tokens),
+    )
+
+    def publish(num_tokens, request_id):
+        unit = type("U", (), {"num_tokens": num_tokens})()
+        tier._lane_adopts[request_id] = _Lane(
+            num_tokens=num_tokens,
+            frontier=unit,
+            state=None,
+            pairs=[],
+            landed_step=tier._step,
+        )
+        tier._publish_lanes()
+        tier._lane_adopts.pop(request_id, None)
+
+    publish(2 * tier.block_size, "aligned")
+    publish(2 * tier.block_size + 1, "inside")
+    assert published == [2 * tier.block_size]
+    assert tier.restore_stats.lane_unpublishable == 1
+
+    # No frontier at all: nothing to publish, and it is not a silent loss.
+    publish(tier.block_size, "no-frontier")
+    assert tier.restore_stats.lane_unpublishable >= 1
