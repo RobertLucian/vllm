@@ -177,13 +177,19 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
         max_len = int(model_config.max_model_len)
         budget = int(scheduler_config.max_num_batched_tokens or 0) or block * 16
         chunk = max(block, min(budget // 2, block * 4, max_len))
+        # Geometric from two blocks to the operator's own limit, and the last
+        # point *is* that limit: the deepest context is the one a polynomial gets
+        # wrong, so a sweep that stops short measures the easy part only.
+        start = min(max_len, max(block * 2, chunk * 2))
+        points_n = max(2, self.CALIBRATION_POINTS)
+        factor = (max_len / start) ** (1.0 / (points_n - 1)) if start < max_len else 1.0
         depths: list[int] = []
-        depth = min(max_len, max(block * 2, chunk * 2))
-        while True:
-            depths.append(depth)
-            if depth >= max_len or len(depths) >= self.CALIBRATION_POINTS:
-                break
-            depth = min(max_len, max(depth + block, int(depth * 1.8)))
+        depth = float(start)
+        for i in range(points_n):
+            depths.append(int(min(max_len, round(depth))))
+            depth *= factor
+        depths[-1] = max_len
+        depths = sorted(set(depths))
         points: list[tuple[int, float]] = []
         began = _time.perf_counter()
         for depth in depths:

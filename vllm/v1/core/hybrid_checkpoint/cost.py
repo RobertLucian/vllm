@@ -304,7 +304,8 @@ class PrefillFit:
             f"({len(self.depths)} points"
             + (f", {elapsed_s:.1f} s" if elapsed_s is not None else "")
             + ")",
-            f"  {'depth':>9}  {'measured':>10}  {'predicted':>10}  {'error':>8}",
+            f"  {'depth':>9}  {'measured':>10}  {'predicted':>10}  {'error':>8}"
+            "   (per token)",
         ]
         for depth, measured, predicted in zip(
             self.depths, self.measured_s, self.predicted_s
