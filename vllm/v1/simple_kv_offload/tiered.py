@@ -3219,6 +3219,15 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             if request_id in scheduled:
                 self._lane_adopts.pop(request_id, None)
 
+    def armed_return_blocks(self) -> int:
+        """Blocks still needed by returns that hold a hit the pass has not taken.
+
+        The scheduler reserves these inside its per-pass budget so a long prefill
+        chunk cannot eat the last blocks a return needs: the return is waiting on
+        a copy that has already been planned, and its wait is the cheaper one to
+        resolve (window `d4`: 64 of 73 hits were refused at `allocate_slots`)."""
+        return sum(len(slots) for lane in self._lanes.values() for slots in lane.slots)
+
     def _lane_landed(self, request_id: str) -> None:
         """A lane hit's copy has landed: adopt the point's state again, and
         release whatever restores shared its load event."""
