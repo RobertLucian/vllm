@@ -84,3 +84,24 @@ def test_the_one_value_function_is_documented_in_the_policy() -> None:
     assert "walk.size_last" in source
     assert "_freq(session, now)" in source
     assert "session.stamp" in source
+
+
+def test_the_denominator_is_the_span_the_gain_measures() -> None:
+    """C7's open question, closed: `gain` and `size` come from the *same* walk.
+
+    `value = stamp + (1+freq) * walk.gain_last / walk.size_last`, where
+    `gain_last` is `cost.seconds(group_ids, low, reach)` -- the prefill of the
+    span the walk would evict -- and `size_last` is the blocks that same span
+    holds. So the quotient is seconds-per-block-freed, not "prefill of the whole
+    prefix over a handful of state blocks", which would make a long session look
+    cheap to keep and evict the wrong thing.
+    """
+    source = inspect.getsource(RamGreedyDualSizeFrequency._walk)
+    # The gain and the size are accumulated in the same walk over the same span.
+    assert "walk.gain_last = self.cost.seconds(self.group_ids, low, reach)" in source
+    assert "walk.size_last += held" in source
+    scored = inspect.getsource(RamGreedyDualSizeFrequency._scored)
+    assert "walk.gain_last / max(" in scored and "walk.size_last" in scored
+    # A unit's blocks are not counted twice: the walk adds the blocks it would
+    # free, not the state blocks alone.
+    assert "blocks" not in scored.split("value =")[1].split("return")[0]

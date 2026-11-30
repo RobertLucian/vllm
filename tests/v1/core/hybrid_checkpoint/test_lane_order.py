@@ -218,3 +218,33 @@ def test_a_lane_point_is_published_only_on_a_block_boundary(monkeypatch):
     # No frontier at all: nothing to publish, and it is not a silent loss.
     publish(tier.block_size, "no-frontier")
     assert tier.restore_stats.lane_unpublishable >= 1
+
+
+def test_an_in_block_point_has_no_aligned_floor_to_publish():
+    """Why `_publish_lanes` publishes nothing for a lane hit today.
+
+    A lane hit's point is an exact end, i.e. in-block, and the block holding its
+    state is the block its request goes on writing. The cheap alternative would
+    be to publish the *aligned floor* of that point instead -- but the floor is
+    not a resume point the graph holds: this walks the parent chain of every
+    in-block unit produced by a rotation and asserts that no ancestor sits on a
+    block boundary. Publishing would have to claim the point's block against the
+    request's writes (the full fix), not fall back to the floor.
+    """
+    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
+    tier = manager(engine)
+    rotate(engine)
+    graph = tier._checkpoints.graph
+    inside = [u for u in graph.units.values() if u.num_tokens % tier.block_size]
+    assert inside, "no in-block unit was produced, the test proves nothing"
+    for unit in inside:
+        node = unit
+        seen = set()
+        while node is not None and node.key not in seen:
+            seen.add(node.key)
+            if 0 < node.num_tokens % tier.block_size == 0:
+                raise AssertionError(
+                    f"an aligned ancestor exists at {node.num_tokens} for the "
+                    f"in-block point {unit.num_tokens}: the floor could be published"
+                )
+            node = graph.units.get(node.parent) if node.parent is not None else None
