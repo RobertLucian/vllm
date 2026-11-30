@@ -816,8 +816,14 @@ class RamGreedyDualSizeFrequency:
         return self._chat_usage()
 
     def chat_over(self) -> bool:
-        """Whether the class holds more than its share of the tier."""
-        return self._chat_blocks > self._chat_cap
+        """Whether the class holds more than its share of the tier.
+
+        Reads the live usage, not `_chat_blocks`: that is only refreshed once per
+        eviction, so a gauge built from it could disagree with the block count
+        next to it (window `p5`: 129 blocks against a 63-block cap, reported as
+        "not over").
+        """
+        return self.chat_blocks() > self._chat_cap
 
     def chat_headroom(self) -> int:
         """Blocks the chat class may still take under its share of the tier.
