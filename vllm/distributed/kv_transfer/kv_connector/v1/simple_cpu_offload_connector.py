@@ -313,6 +313,13 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is not None:
             self.worker_handler.register_kv_caches(kv_caches)
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Blocks whose load copy failed: the engine recomputes them rather than
+        resuming on a hole (base.py:469)."""
+        if self.worker_handler is None:
+            return set()
+        return self.worker_handler.get_block_ids_with_load_errors()
+
     def get_aligned_num_cpu_blocks(self) -> int | None:
         if self.worker_handler is None:
             return None

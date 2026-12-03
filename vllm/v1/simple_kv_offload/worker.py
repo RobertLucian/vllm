@@ -30,6 +30,21 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _cuda_bad_state() -> bool:
+    """Whether the CUDA context is in a sticky-error state.
+
+    After such an error `torch.Event.query()` reports every event as complete,
+    so a failed copy would read as a landed one.
+    """
+    check = getattr(torch._C, "_cuda_isInBadState", None)
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
 class SimpleCPUOffloadWorker:
     """Worker-side handler for CPU offloading transfers."""
 
@@ -408,6 +423,13 @@ class SimpleCPUOffloadWorker:
                 wait_event=self._store_compute_done,
             )
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Blocks whose load copy failed since the last call (base hook)."""
+        take = getattr(self._backend, "take_load_failures", None)
+        if take is None:
+            return set()
+        return take()
+
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
@@ -481,6 +503,12 @@ class SimpleCPUOffloadWorker:
         """Non-blocking poll for completed events and return the high-water mark."""
         events = self._store_events if is_store else self._load_events
         hwm = self._store_hwm if is_store else self._load_hwm
+        if events and _cuda_bad_state():
+            logger.error(
+                "CUDA is in a bad state; not accepting KV %s completions",
+                "store" if is_store else "load",
+            )
+            return hwm
         while events:
             event_idx, event = events[0]
             if not event.query():

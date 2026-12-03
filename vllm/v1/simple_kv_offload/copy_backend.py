@@ -45,6 +45,11 @@ class DmaCopyBackend:
         self._store_queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
+        # Blocks whose load copy raised. A failed copy must not read as a
+        # landed one: the scheduler needs the block ids to recompute instead of
+        # trusting a hole. Written by the copy thread, drained by the worker.
+        self._load_failures: set[int] = set()
+        self._failures_lock = threading.Lock()
 
     def init(
         self,
@@ -85,10 +90,25 @@ class DmaCopyBackend:
         self._store_queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
-            args=(self._load_queue, self._store_queue, device, load_stream, store_stream),
+            args=(
+                self._load_queue,
+                self._store_queue,
+                device,
+                load_stream,
+                store_stream,
+                self._load_failures,
+                self._failures_lock,
+            ),
             daemon=True,
         )
         self._thread.start()
+
+    def take_load_failures(self) -> set[int]:
+        """Drain the block ids whose load copy failed (GPU blocks)."""
+        with self._failures_lock:
+            failed = self._load_failures
+            self._load_failures = set()
+            return failed
 
     def launch_copy(
         self,
@@ -145,6 +165,8 @@ class DmaCopyBackend:
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
+        load_failures: set[int],
+        failures_lock: threading.Lock,
     ) -> None:
         current_platform.set_device(device)
         while True:
@@ -175,7 +197,24 @@ class DmaCopyBackend:
             stream = store_stream if is_store else load_stream
             if wait_event is not None:
                 stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
-            event = torch.Event()
-            event.record(stream)
+            try:
+                copy_blocks(src_blocks, dst_blocks, params)
+                event = torch.Event()
+                event.record(stream)
+            except Exception:
+                # A raise here used to end this thread, so every later copy
+                # silently never completed and get_finished hung. Report the
+                # blocks instead and complete the item: a record that stays
+                # unrecorded queries complete, so no waiter blocks forever,
+                # and the worker marks the blocks invalid so the engine
+                # recomputes rather than resuming on a hole.
+                logger.exception(
+                    "KV copy failed (%s of %d blocks); reporting them invalid",
+                    "store" if is_store else "load",
+                    len(dst_blocks),
+                )
+                if not is_store:
+                    with failures_lock:
+                        load_failures.update(dst_blocks)
+                event = torch.Event()
             events_list.append((event_idx, event))
