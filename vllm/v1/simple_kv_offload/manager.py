@@ -1030,7 +1030,8 @@ class SimpleCPUOffloadScheduler:
         self._holding = holding
 
     def _end_hold(self, now: float, how: str) -> None:
-        assert self._held_since is not None
+        if self._held_since is None:
+            return
         ms = int((now - self._held_since) * 1000)
         stats = self.lazy_spill_stats
         stats.hold_episodes += 1

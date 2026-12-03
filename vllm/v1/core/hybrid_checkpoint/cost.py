@@ -104,7 +104,8 @@ class PrefillCostModel:
         )
 
     def reload_seconds(self, a: int, b: int) -> float:
-        assert self.reload_per_token is not None
+        if self.reload_per_token is None:
+            raise ValueError("reload cost is unavailable: the fit is invalid")
         return max(0, b - a) * self.reload_per_token
 
 

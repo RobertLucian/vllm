@@ -83,7 +83,7 @@ def test_a_reload_cost_scales_with_the_span() -> None:
     # Without one, a reload is not priced at all (the caller prefills instead).
     without = PrefillCostModel(QUADRATIC)
     assert without.reload_per_token is None
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="reload cost is unavailable"):
         without.reload_seconds(0, 1600)
 
 

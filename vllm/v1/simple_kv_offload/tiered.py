@@ -1107,7 +1107,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         policy, pool = self.ram_policy, self._gpu_block_pool
         if policy is None or pool is None:
             return False
-        assert block.block_hash is not None
+        if block.block_hash is None:
+            return False
         extra = pool.cached_block_hashes_by_block.get(block.block_id, ())
         keys = (block.block_hash, *extra)
         # A queued request's (a sibling of a superseded turn) is read again.
@@ -1183,7 +1184,8 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         if not frontiers.entries:
             return False
         pool = self._gpu_block_pool
-        assert pool is not None
+        if pool is None:
+            return False
         cpu = self.cpu_block_pool.cached_block_hash_to_block
         policy = self.ram_policy
         for key in (

@@ -585,6 +585,17 @@ class CacheConfig:
             raise ValueError(
                 'prefix_cache_leaf_last requires prefix_cache_eviction="gds" or "gdsf"'
             )
+        # The field's default (see `prefix_cache_frequency_half_life_seconds`).
+        if (
+            policy not in ("gds", "gdsf")
+            and self.prefix_cache_frequency_half_life_seconds != 600.0
+        ):
+            # Only the gds policies score by frequency; under any other policy
+            # the half-life is dead configuration that reads as if it mattered.
+            raise ValueError(
+                "prefix_cache_frequency_half_life_seconds is only used by "
+                'prefix_cache_eviction="gds" or "gdsf"'
+            )
         if (
             self.prefix_cache_leaf_idle_seconds is not None
             and not self.prefix_cache_leaf_last

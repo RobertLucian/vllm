@@ -68,6 +68,7 @@ from dataclasses import dataclass, field
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.hybrid_checkpoint.cost import PrefillCosts
+from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -193,6 +194,8 @@ class SessionLoss:
     # Seconds since it was last used (its turn finished or it was resumed).
     idle_s: float
 
+logger = init_logger(__name__)
+
 
 class RamGreedyDualSizeFrequency:
     """CachedBlockEvictionPolicy of the RAM pool (module docstring)."""
@@ -236,6 +239,18 @@ class RamGreedyDualSizeFrequency:
             raise ValueError("chat_resident_s must be 0 or more")
         if not 0.0 <= chat_pool_fraction <= 1.0:
             raise ValueError("chat_pool_fraction must be in [0, 1]")
+        if chat_resident_s > 0.0 and chat_pool_fraction == 0.0:
+            # The cap is `chat_pool_fraction * blocks`, so a zero fraction makes
+            # the cap zero: the class would be permanently over it, never
+            # resident, and its blocks the first to go. A zero fraction means
+            # "no chat class", so residency is turned off rather than left on
+            # in name only.
+            logger.warning(
+                "chat_resident_s=%s has no effect with chat_pool_fraction=0; "
+                "chat residency is off",
+                chat_resident_s,
+            )
+            chat_resident_s = 0.0
         self.chat_resident_s = chat_resident_s
         # The share of the RAM tier the chat class may hold. Irrelevant while
         # none is over it: agents borrow the rest (nothing is reserved). Once

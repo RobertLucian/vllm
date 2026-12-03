@@ -171,16 +171,18 @@ class SimpleCPUOffloadWorker:
             raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
                 cache.untyped_storage()
             )
-            assert raw.numel() >= start + span, (
-                f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
-                f"the {span} bytes it places at offset {start}"
-            )
+            if raw.numel() < start + span:
+                raise ValueError(
+                    f"KV cache {name!r} storage has {raw.numel()} bytes, smaller "
+                    f"than the {span} bytes it places at offset {start}"
+                )
             regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
             groups_per_layer, remainder = divmod(len(regions), len(layer_names))
-            assert remainder == 0, (
-                f"KV cache {name!r} places {len(layer_names)} layers in "
-                f"{len(regions)} block-strided regions"
-            )
+            if remainder:
+                raise ValueError(
+                    f"KV cache {name!r} places {len(layer_names)} layers in "
+                    f"{len(regions)} block-strided regions"
+                )
             for idx, region in enumerate(regions):
                 key = (region.device, region.data_ptr())
                 if key in seen:

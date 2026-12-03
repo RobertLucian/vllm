@@ -176,6 +176,27 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 f"expected one of {VALID_KV_OFFLOAD_BACKENDS}"
             )
         disk_mode = kv_offload_backend == "disk"
+        if disk_mode and lazy_offload:
+            # Lazy offload spills a block ahead of reuse; the disk tier stores
+            # and restores. Running both would copy the same block for two
+            # reasons and nothing tests that interaction.
+            raise ValueError(
+                'kv_offload_backend="disk" cannot be combined with lazy_offload'
+            )
+        if cpu_capacity_per_rank > 0:
+            try:
+                import psutil
+
+                available = psutil.virtual_memory().available
+            except Exception:  # pragma: no cover - platform without psutil
+                available = None
+            if available is not None and cpu_capacity_per_rank > available:
+                logger.warning(
+                    "RAM tier wants %.1f GiB but only %.1f GiB is available; "
+                    "allocating it will pressure the host",
+                    cpu_capacity_per_rank / (1024**3),
+                    available / (1024**3),
+                )
         self._cache_hit_source = (
             CacheHitSource.DISK if disk_mode else CacheHitSource.HOST
         )
