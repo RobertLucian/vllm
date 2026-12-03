@@ -21,6 +21,7 @@ from vllm.v1.simple_kv_offload.tiered import (
     _REQUEUE_STEPS,
     TieredCPUOffloadScheduler,
     _Lane,
+    _Restore,
     _Unit,
 )
 
@@ -1141,3 +1142,81 @@ def test_publishing_a_lane_that_paired_one_block_space_is_counted():
 
     assert tiered.restore_stats.lane_unpublishable == unpublished + 1
     assert tiered.restore_stats.lane_outcomes.get("publish_incomplete") == 1
+
+
+def test_aborting_a_chunked_restore_frees_what_it_still_held():
+    """A chunked restore holds RAM blocks it has not loaded yet, and the ones
+    it took this step but did not send. Aborting it has to return every one of
+    them to RAM's order and to `_loading_cpu`, or the room it kept is lost for
+    the rest of the run."""
+    engine = make_engine(
+        False, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=0.15
+    )
+    tier = manager(engine)
+    cpu_pool = tier.cpu_block_pool
+    pending = cpu_pool.get_new_blocks(2)
+    held = [b.block_id for b in pending]
+    free_before = cpu_pool.get_num_free_blocks()
+
+    restore = _Restore(
+        request_id="r-chunk",
+        num_tokens=2 * BLOCK,
+        loads=[],
+        pinned=[],
+        frontier=None,
+        state=None,
+    )
+    restore.chunked = True
+    restore.pending = list(pending)
+    tier._loading_cpu.update(held)
+    tier._restores["r-chunk"] = restore
+    tier._chunked = restore
+    aborted_before = tier.restore_stats.chunked_aborted
+
+    tier._abort_chunked(restore)
+
+    assert restore.aborted is True
+    assert restore.pending == []
+    assert tier._chunked is None
+    assert "r-chunk" not in tier._restores
+    assert tier.restore_stats.chunked_aborted == aborted_before + 1
+    # Every block it held is back: nothing leaks into `_loading_cpu` or the pool.
+    # `free_before` is read after the allocation, so the freed blocks come back
+    # on top of it.
+    assert not (set(held) & tier._loading_cpu)
+    assert cpu_pool.get_num_free_blocks() == free_before + len(pending)
+
+
+def test_a_spill_that_needs_the_chunked_restore_aborts_it_without_leaking():
+    """Preemption mid-restore with a store already queued: the store needs the
+    room the chunked restore still waits for, so the restore is aborted and the
+    store proceeds. Aborting is what makes the store possible, so the abort must
+    free every block the restore held and leave nothing behind."""
+    engine = make_engine(
+        False, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=0.15
+    )
+    tier = manager(engine)
+    cpu_pool = tier.cpu_block_pool
+    pending = cpu_pool.get_new_blocks(2)
+    held = [b.block_id for b in pending]
+
+    restore = _Restore(
+        request_id="r-spill",
+        num_tokens=2 * BLOCK,
+        loads=[],
+        pinned=[],
+        frontier=None,
+        state=None,
+    )
+    restore.chunked = True
+    restore.pending = list(pending)
+    tier._loading_cpu.update(held)
+    tier._restores["r-spill"] = restore
+    tier._chunked = restore
+    free_before = cpu_pool.get_num_free_blocks()
+
+    assert tier._relieve_spill_stall() is True
+
+    assert restore.aborted is True
+    assert not (set(held) & tier._loading_cpu)
+    assert cpu_pool.get_num_free_blocks() == free_before + len(pending)
