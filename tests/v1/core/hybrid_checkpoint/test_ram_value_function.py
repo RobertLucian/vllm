@@ -37,12 +37,14 @@ pytestmark = pytest.mark.cpu_test
 
 def test_the_ranking_knob_is_gone() -> None:
     """One rule, not three policies."""
-    assert "ladder_ranking" not in inspect.signature(
-        RamGreedyDualSizeFrequency.__init__
-    ).parameters
-    assert "may_drop_point" not in inspect.signature(
-        RamGreedyDualSizeFrequency.__init__
-    ).parameters
+    assert (
+        "ladder_ranking"
+        not in inspect.signature(RamGreedyDualSizeFrequency.__init__).parameters
+    )
+    assert (
+        "may_drop_point"
+        not in inspect.signature(RamGreedyDualSizeFrequency.__init__).parameters
+    )
     assert not hasattr(RamGreedyDualSizeFrequency, "ladder_ranking")
     assert not hasattr(RamGreedyDualSizeFrequency, "ladder_p")
     assert not hasattr(RamGreedyDualSizeFrequency, "take_dropped_points")
@@ -51,9 +53,10 @@ def test_the_ranking_knob_is_gone() -> None:
 def test_the_connector_no_longer_takes_the_ranking() -> None:
     from vllm.v1.simple_kv_offload.tiered import TieredCPUOffloadScheduler
 
-    assert "ram_ladder_ranking" not in inspect.signature(
-        TieredCPUOffloadScheduler.__init__
-    ).parameters
+    assert (
+        "ram_ladder_ranking"
+        not in inspect.signature(TieredCPUOffloadScheduler.__init__).parameters
+    )
     assert not hasattr(TieredCPUOffloadScheduler, "_may_drop_point")
     assert not hasattr(TieredCPUOffloadScheduler, "_drain_dropped_points")
 

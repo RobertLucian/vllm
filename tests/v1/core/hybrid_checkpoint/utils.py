@@ -108,9 +108,7 @@ def tiered_cpu_connector(
             "cpu_bytes_to_use": 1 << 40,
             "ram_eviction": ram_eviction,
             "prefill_cost_coefficients": (
-                None
-                if prefill_cost_polynomial is not None
-                else [1.862e-5, 3.33e-6]
+                None if prefill_cost_polynomial is not None else [1.862e-5, 3.33e-6]
             ),
             "prefill_cost_polynomial": prefill_cost_polynomial,
             "ram_state_spacing_blocks": ram_state_spacing_blocks,

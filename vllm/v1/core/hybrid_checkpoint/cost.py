@@ -63,8 +63,7 @@ class PrefillCostModel:
             # that costs nothing is refused where it is configured, as it
             # would make the eviction order arbitrary.)
             raise ValueError(
-                "prefill cost coefficients need c0, c1, c2 >= 0, "
-                f"got {coefficients}"
+                f"prefill cost coefficients need c0, c1, c2 >= 0, got {coefficients}"
             )
         if self.reload_per_token is not None and self.reload_per_token < 0:
             raise ValueError(
@@ -98,7 +97,8 @@ class PrefillCostModel:
         if b <= a:
             return 0.0
         return sum(
-            self.coefficient(degree) * (b ** (degree + 1) - a ** (degree + 1))
+            self.coefficient(degree)
+            * (b ** (degree + 1) - a ** (degree + 1))
             / (degree + 1)
             for degree in range(len(self.coefficients))
         )
@@ -243,8 +243,7 @@ def costs_from_polynomial(
     if coefficients is not None:
         if len(coefficients) not in (2, 3):
             raise ValueError(
-                "prefill_cost_coefficients are (d, e) or (d, e, r), "
-                f"got {coefficients}"
+                f"prefill_cost_coefficients are (d, e) or (d, e, r), got {coefficients}"
             )
         return PrefillCosts(
             total=PrefillCostModel.from_pair(
@@ -305,8 +304,10 @@ class PrefillFit:
             f"({len(self.depths)} points"
             + (f", {elapsed_s:.1f} s" if elapsed_s is not None else "")
             + ")",
-            f"  {'depth':>9}  {'measured':>10}  {'predicted':>10}  {'error':>8}"
-            "   (per token)",
+            (
+                f"  {'depth':>9}  {'measured':>10}  {'predicted':>10}  {'error':>8}"
+                "   (per token)"
+            ),
         ]
         for depth, measured, predicted in zip(
             self.depths, self.measured_s, self.predicted_s
@@ -424,9 +425,12 @@ def fit_prefill_cost(
         if quad is not None:
             rmse_lin, _ = stats(linear[1])
             rmse_quad, _ = stats(quad[1])
-            if rmse_lin > 0 and rmse_quad < rmse_lin * (1.0 - quadratic_margin):
-                if all(c >= 0 for c in quad[0]):
-                    coef, predicted = quad
+            if (
+                rmse_lin > 0
+                and rmse_quad < rmse_lin * (1.0 - quadratic_margin)
+                and all(c >= 0 for c in quad[0])
+            ):
+                coef, predicted = quad
     if any(c < 0 for c in coef):
         coef, predicted = linear
         if any(c < 0 for c in coef):

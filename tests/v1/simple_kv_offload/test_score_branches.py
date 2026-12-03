@@ -44,18 +44,22 @@ def _session(chat: bool = False, freq: float = 0.0, freq_at: float = 0.0) -> _Se
 def test_a_dead_segment_is_priced_before_every_session(monkeypatch):
     """RAM blocks nothing reads go first, whatever anyone is worth."""
     policy = _policy()
-    walk = _Walk(gain=9.0, gain_last=9.0, size_last=1, live=[[object()]], dead=[object()])
+    walk = _Walk(
+        gain=9.0, gain_last=9.0, size_last=1, live=[[object()]], dead=[object()]
+    )
     monkeypatch.setattr(policy, "_walk", lambda session, gone=(): walk)
 
     assert policy._score(_session(), now=0.0) == _DEAD_SCORE
 
 
 def test_a_session_with_nothing_exclusive_is_retired(monkeypatch):
-    """gain <= 0: every block it holds is shared, so it retires rather than
+    """Gain <= 0: every block it holds is shared, so it retires rather than
     being pushed -- and it is recorded for the retire path."""
     policy = _policy()
     monkeypatch.setattr(
-        policy, "_walk", lambda session, gone=(): _Walk(gain_last=0.0, size_last=1, live=[[object()]])
+        policy,
+        "_walk",
+        lambda session, gone=(): _Walk(gain_last=0.0, size_last=1, live=[[object()]]),
     )
     session = _session()
 
@@ -69,12 +73,16 @@ def test_a_session_with_nothing_exclusive_is_retired(monkeypatch):
     "engine fixture in test_tiered_cpu_tier.py",
     strict=False,
 )
-def test_a_chat_class_over_its_share_goes_first_oldest_at_the_smallest_score(monkeypatch):
+def test_a_chat_class_over_its_share_goes_first_oldest_at_the_smallest_score(
+    monkeypatch,
+):
     """Over the cap the class's oldest goes first whatever it is worth: the
     score falls as the session gets older, so the smallest score is the oldest."""
     policy = _policy(chat_resident_s=60.0, chat_pool_fraction=0.15)
     monkeypatch.setattr(
-        policy, "_walk", lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]])
+        policy,
+        "_walk",
+        lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]]),
     )
     policy._chat_blocks = policy._chat_cap + 1
     now = 100.0
@@ -95,7 +103,9 @@ def test_a_chat_inside_its_window_is_resident(monkeypatch):
     is not a candidate at all."""
     policy = _policy(chat_resident_s=60.0, chat_pool_fraction=0.15)
     monkeypatch.setattr(
-        policy, "_walk", lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]])
+        policy,
+        "_walk",
+        lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]]),
     )
     policy._chat_blocks = 1  # under the cap
 

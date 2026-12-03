@@ -25,10 +25,9 @@ import random
 import pytest
 
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import KVCacheBlock
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.request import RequestStatus
-
-from vllm.v1.core.block_pool import KVCacheBlock
 from vllm.v1.simple_kv_offload.tiered import LANE_OUTCOMES, _Lane
 
 from .test_tiered_cpu_tier import (
@@ -51,9 +50,7 @@ def _init_hash():
 def test_no_more_lane_loads_in_flight_than_the_limit():
     """With one load slot, a lane hit is reported only when the slot is free:
     every accepted hit is taken with nothing else in flight."""
-    engine = make_engine(
-        True, BLOCK, num_blocks=40, max_num_inflight_kv_loads=1
-    )
+    engine = make_engine(True, BLOCK, num_blocks=40, max_num_inflight_kv_loads=1)
     tier = manager(engine)
     original = tier._lane_hit
     taken: list[int] = []
@@ -192,6 +189,7 @@ def test_a_lane_point_is_published_only_on_a_block_boundary(monkeypatch):
     engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
     tier = manager(engine)
     published: list[int] = []
+
     def record(unit, state, blocks=None):
         # `_register_point` reports whether the point was adopted.
         published.append(unit.num_tokens)

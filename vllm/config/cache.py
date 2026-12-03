@@ -642,8 +642,7 @@ class CacheConfig:
                 # A total model that costs nothing makes the eviction order
                 # arbitrary. (One *group* of a per-group model may be free.)
                 raise ValueError(
-                    "prefill_cost_coefficients (d, e) need d > 0, "
-                    f"got {coefficients}"
+                    f"prefill_cost_coefficients (d, e) need d > 0, got {coefficients}"
                 )
 
             try:

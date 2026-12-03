@@ -1065,7 +1065,9 @@ def test_chat_over_agrees_with_the_block_count_beside_it():
     """The two gauges are read together, so they must not disagree: `chat_over`
     used to compare a count refreshed once per eviction against the cap, and
     window `p5` reported 129 blocks held with "not over"."""
-    engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=0.0)
+    engine = make_engine(
+        True, BLOCK, num_blocks=40, ram_eviction="gdsf", chat_pool_fraction=0.0
+    )
     tier = manager(engine)
     policy = tier.ram_policy
     assert policy is not None

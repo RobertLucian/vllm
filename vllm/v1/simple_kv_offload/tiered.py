@@ -30,9 +30,10 @@ the connector finds the deepest point the request can resume at with blocks
 from either tier, loads the blocks only RAM holds into GPU blocks, caches them
 under their own keys (re-indexing an exact-end state as a GPU frontier), and
 pins them until the request is admitted. The ordinary GPU lookup then makes
-the hit; a returning turn is an async external hit the scheduler allocates for, so a session split
-across the tiers in any order resumes whole. Restores run side by side while
-a step's blocks stay free for the running requests (`_start_restore`). A
+the hit; a returning turn is an async external hit the scheduler allocates
+for, so a session split across the tiers in any order resumes whole. Restores
+run side by side while a step's blocks stay free for the running requests
+(`_start_restore`). A
 request waits for room to restore into as long as blocks take to free up;
 the requests behind it in the queue pass it for `_HEAD_PASS_S`, then wait
 with it (`_behind_head`), so a long session's restore is not starved by
@@ -50,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.hybrid_checkpoint.cost import (
     SHIPPED_PAIR,
     PrefillCostModel,
@@ -65,7 +67,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -79,7 +80,6 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadWorkerMetadata,
 )
 from vllm.v1.simple_kv_offload.metrics import SimpleCPUOffloadStats, TieredMetricName
-
 from vllm.v1.simple_kv_offload.ram_policy import (
     RamEvictionStats,
     RamGreedyDualSizeFrequency,
@@ -660,9 +660,7 @@ class _Lane:
     # (group id, destination GPU block, RAM source) as the scheduler
     # allocated them: the point's checkpoint keys go on these blocks when the
     # request is admitted, as their secondary keys.
-    pairs: list[tuple[int, KVCacheBlock, KVCacheBlock]] = field(
-        default_factory=list
-    )
+    pairs: list[tuple[int, KVCacheBlock, KVCacheBlock]] = field(default_factory=list)
     # Per group, the (block index, RAM source) the lookup found. The index is
     # what places a state at the block its position falls in; `pairs` is what
     # `_issue_lane` actually copied.
@@ -1006,9 +1004,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                         "ram_eviction='gdsf' needs prefill_cost_coefficients [D, E] "
                         "or prefill_cost_polynomial"
                     )
-                self._costs = costs_from_polynomial(
-                    {"default": [*SHIPPED_PAIR]}, None
-                )
+                self._costs = costs_from_polynomial({"default": [*SHIPPED_PAIR]}, None)
                 logger.warning(
                     "prefill cost: shipped default until the startup calibration "
                     "replaces it (%s)",
@@ -2436,10 +2432,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         if logger.isEnabledFor(level):
             logger.log(
                 level,
-                "Tiered KV restore %s for %s at %d tokens: " + message,
+                "Tiered KV restore %s for %s at %d tokens: %s",
                 event,
                 restore.request_id,
                 restore.num_tokens,
+                message,
                 *args,
             )
 
@@ -3288,7 +3285,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             return
         block_size = self.block_size
         stats = self.restore_stats
-        for request_id, lane in list(self._lane_adopts.items()):
+        for _request_id, lane in list(self._lane_adopts.items()):
             if lane.publishes:
                 continue
             lane.publishes = True
@@ -3765,9 +3762,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             chosen.setdefault(stretch, (k, key))
         return {key: k * self.block_size for k, key in chosen.values()}
 
-    def set_prefill_polynomial(
-        self, polynomial: Mapping[str, Sequence[float]]
-    ) -> bool:
+    def set_prefill_polynomial(self, polynomial: Mapping[str, Sequence[float]]) -> bool:
         """Replace the prefill cost model with one measured at startup.
 
         The startup calibration measures the model's own prefill curve and
@@ -3795,7 +3790,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         policy = self.ram_policy
         if policy is not None:
             policy.cost = costs
-        logger.info("prefill cost model set from the startup calibration: %s", normalized)
+        logger.info(
+            "prefill cost model set from the startup calibration: %s", normalized
+        )
         return True
 
     def _hold_prefill_points(
@@ -4470,9 +4467,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         for reason, total in current.lane_outcomes.items():
             delta = total - previous.lane_outcomes.get(reason, 0)
             if delta > 0:
-                stats.increase_counter(
-                    TieredMetricName.LANE_OUTCOMES, delta, (reason,)
-                )
+                stats.increase_counter(TieredMetricName.LANE_OUTCOMES, delta, (reason,))
         for metric, fields in (
             (TieredMetricName.RESTORES, RESTORE_EVENT_TO_FIELD),
             (TieredMetricName.ADMISSION, ADMISSION_EVENT_TO_FIELD),

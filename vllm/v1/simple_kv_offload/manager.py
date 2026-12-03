@@ -262,9 +262,7 @@ class SimpleCPUOffloadScheduler:
         # (`--reserved-priority-slots`, `priority <= 0`): those are the chats,
         # and only under that policy is a request's class meaningful (without
         # it every request has priority 0).
-        self._priority_policy = (
-            self.vllm_config.scheduler_config.policy == "priority"
-        )
+        self._priority_policy = self.vllm_config.scheduler_config.policy == "priority"
         self.kv_cache_config = kv_cache_config
         # When disk mode is active, the offload pool size is disk-based.
         offload_capacity = (
@@ -1151,9 +1149,8 @@ class SimpleCPUOffloadScheduler:
         # _prepare_eager_store_specs via yield_req_data (eager mode); in lazy
         # mode the finish-time handoff carries them.
         if (
-            (not self._lazy_mode or self._is_chat(request))
-            and req_id not in self._reqs_to_store
-        ):
+            not self._lazy_mode or self._is_chat(request)
+        ) and req_id not in self._reqs_to_store:
             self._reqs_to_store[req_id] = StoreRequestState(
                 request=request,
                 block_ids=tuple([] for _ in range(num_groups)),
@@ -1392,9 +1389,10 @@ class SimpleCPUOffloadScheduler:
         # flight cost, plus what this walk adds, stays under it (`_target_free`
         # is the watermark the walk is aimed at; this is how much of the copy
         # road it may be using to get there).
-        budget_blocks = max(
-            0, self._outstanding_bytes - in_flight * self._block_bytes
-        ) // self._block_bytes
+        budget_blocks = (
+            max(0, self._outstanding_bytes - in_flight * self._block_bytes)
+            // self._block_bytes
+        )
 
         policy = gpu_pool.eviction_policy
         order: Iterable[KVCacheBlock] = (

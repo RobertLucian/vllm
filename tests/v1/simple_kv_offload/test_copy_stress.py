@@ -47,9 +47,7 @@ def test_loads_and_stores_both_complete_through_one_thread(monkeypatch):
         calls.append((bool(params), list(dst_blocks)))
 
     monkeypatch.setattr(copy_backend, "copy_blocks", record)
-    monkeypatch.setattr(
-        copy_backend, "torch", types.SimpleNamespace(Event=_FakeEvent)
-    )
+    monkeypatch.setattr(copy_backend, "torch", types.SimpleNamespace(Event=_FakeEvent))
 
     thread = threading.Thread(
         target=DmaCopyBackend._copy_loop,

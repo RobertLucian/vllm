@@ -66,9 +66,9 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 
+from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.hybrid_checkpoint.cost import PrefillCosts
-from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -193,6 +193,7 @@ class SessionLoss:
     kinds: tuple[str, ...]
     # Seconds since it was last used (its turn finished or it was resumed).
     idle_s: float
+
 
 logger = init_logger(__name__)
 
@@ -722,9 +723,7 @@ class RamGreedyDualSizeFrequency:
         # running turn, and every key a queued one lists.
         protected = 0
         for position, unit in session.units:
-            if position <= reach and (
-                unit in self._held or unit in self._queued_units
-            ):
+            if position <= reach and (unit in self._held or unit in self._queued_units):
                 # `session.units` is deepest first: the first match is the
                 # deepest point one of them claims.
                 protected = position
@@ -804,8 +803,8 @@ class RamGreedyDualSizeFrequency:
                 # point of the class. It ranks by value once the window is
                 # over, its frequency decayed like anyone else's.
                 return float("inf"), walk
-        value = (1.0 + self._freq(session, now)) * walk.gain_last / max(
-            1, walk.size_last
+        value = (
+            (1.0 + self._freq(session, now)) * walk.gain_last / max(1, walk.size_last)
         )
         if self._overdue(session, now):
             # Abandoned by its own rhythm: before every live session, the

@@ -62,7 +62,6 @@ from typing import TYPE_CHECKING, Any
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorRole,
@@ -75,7 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
-
+from vllm.logger import init_logger
 from vllm.v1.simple_kv_offload.metrics import TieredCPUOffloadPromMetrics
 from vllm.v1.simple_kv_offload.tiered import TieredCPUOffloadScheduler
 
@@ -141,7 +140,10 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
         is the recovery path and always wins) and the env flag is on.
         """
         cache_config = self._vllm_config.cache_config
-        if cache_config.prefill_cost_polynomial or cache_config.prefill_cost_coefficients:
+        if (
+            cache_config.prefill_cost_polynomial
+            or cache_config.prefill_cost_coefficients
+        ):
             logger.info("prefill cost: flag (calibration skipped)")
             return False
         if not envs.VLLM_PREFILL_COST_CALIBRATION:
@@ -185,7 +187,7 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
         factor = (max_len / start) ** (1.0 / (points_n - 1)) if start < max_len else 1.0
         depths: list[int] = []
         depth = float(start)
-        for i in range(points_n):
+        for _i in range(points_n):
             depths.append(int(min(max_len, round(depth))))
             depth *= factor
         depths[-1] = max_len
@@ -258,7 +260,10 @@ class TieredCPUOffloadConnector(SimpleCPUOffloadConnector):
                 tuple(float(c) for c in coefficients) if coefficients else None
             ),
             "prefill_cost_polynomial": (
-                {str(key): [float(c) for c in value] for key, value in polynomial.items()}
+                {
+                    str(key): [float(c) for c in value]
+                    for key, value in polynomial.items()
+                }
                 if polynomial
                 else None
             ),

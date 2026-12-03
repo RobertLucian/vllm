@@ -34,7 +34,9 @@ def test_residency_without_a_share_is_turned_off_not_left_in_name_only():
     assert from_off.chat_resident_s == 0.0
 
     # The same request with a share keeps its window.
-    assert _policy(chat_resident_s=60.0, chat_pool_fraction=0.15).chat_resident_s == 60.0
+    assert (
+        _policy(chat_resident_s=60.0, chat_pool_fraction=0.15).chat_resident_s == 60.0
+    )
     # And no residency with no share is the documented "off" state.
     assert _policy(chat_resident_s=0.0, chat_pool_fraction=0.0).chat_resident_s == 0.0
 

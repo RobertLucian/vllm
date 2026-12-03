@@ -84,7 +84,7 @@ def test_the_connector_reports_failed_blocks_to_the_engine():
     worker._backend = types.SimpleNamespace()
     assert worker.get_block_ids_with_load_errors() == set()
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
+    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
         SimpleCPUOffloadConnector,
     )
 

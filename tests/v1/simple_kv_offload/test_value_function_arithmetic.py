@@ -32,7 +32,9 @@ def _policy() -> RamGreedyDualSizeFrequency:
 
 
 def _session(*, stamp: float, freq: float, key: bytes = b"k") -> _Session:
-    return _Session(key=key, end=1, units=[(1, b"u")], stamp=stamp, freq=freq, freq_at=0.0)
+    return _Session(
+        key=key, end=1, units=[(1, b"u")], stamp=stamp, freq=freq, freq_at=0.0
+    )
 
 
 def _walk(*, gain_last: float, size_last: int) -> _Walk:
@@ -46,7 +48,9 @@ def test_the_score_is_stamp_plus_frequency_weighted_gain_per_block(monkeypatch):
     line. Swapping the multiply and the divide changes the result by an order
     of magnitude and must turn this test red."""
     policy = _policy()
-    monkeypatch.setattr(policy, "_walk", lambda session, gone=(): _walk(gain_last=2.0, size_last=4))
+    monkeypatch.setattr(
+        policy, "_walk", lambda session, gone=(): _walk(gain_last=2.0, size_last=4)
+    )
 
     score = policy._score(_session(stamp=3.0, freq=1.0), now=0.0)
 
@@ -60,7 +64,10 @@ def test_the_higher_value_session_is_evicted_last(monkeypatch):
     cheap = _session(stamp=1.0, freq=0.0, key=b"cheap")
     dear = _session(stamp=1.0, freq=0.0, key=b"dear")
 
-    walks = {cheap.key: _walk(gain_last=2.0, size_last=4), dear.key: _walk(gain_last=8.0, size_last=2)}
+    walks = {
+        cheap.key: _walk(gain_last=2.0, size_last=4),
+        dear.key: _walk(gain_last=8.0, size_last=2),
+    }
     monkeypatch.setattr(policy, "_walk", lambda session, gone=(): walks[session.key])
 
     assert policy._score(cheap, now=now) < policy._score(dear, now=now)

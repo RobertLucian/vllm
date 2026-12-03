@@ -13,11 +13,8 @@ import math
 
 import pytest
 
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import init_none_hash
-
 from vllm.config.cache import CacheConfig
-from .utils import make_hybrid_scheduler, tiered_cpu_connector
+from vllm.utils.hashing import sha256
 from vllm.v1.core.hybrid_checkpoint.cost import (
     MAX_DEGREE,
     PrefillCostModel,
@@ -25,13 +22,18 @@ from vllm.v1.core.hybrid_checkpoint.cost import (
     costs_from_polynomial,
     fit_prefill_cost,
 )
+from vllm.v1.core.kv_cache_utils import init_none_hash
+
+from .utils import make_hybrid_scheduler, tiered_cpu_connector
 
 # Production's fitted pair, and a depth slope steeper than the linear model.
 PAIR = (7.4893e-04, 6.4382e-04)
 QUADRATIC = (1.0e-03, 2.0e-06, 1.0e-11)
 
 
-def simpson_seconds(model: PrefillCostModel, a: int, b: int, steps: int = 2000) -> float:
+def simpson_seconds(
+    model: PrefillCostModel, a: int, b: int, steps: int = 2000
+) -> float:
     """The integral of `marginal` over `[a, b]` (exact for a cubic, which is
     what `seconds` is analytically when c2 is set)."""
     assert steps % 2 == 0
@@ -307,8 +309,12 @@ MEASURED_PREFILL_TOK_S = {8_192: 1342.0, 32_768: 1247.0, 163_840: 884.0}
 TOLERANCE = 0.40
 
 
-@pytest.mark.parametrize("tokens,measured_tok_s", sorted(MEASURED_PREFILL_TOK_S.items()))
-def test_the_model_is_within_tolerance_of_measured_prefill(tokens, measured_tok_s) -> None:
+@pytest.mark.parametrize(
+    "tokens,measured_tok_s", sorted(MEASURED_PREFILL_TOK_S.items())
+)
+def test_the_model_is_within_tolerance_of_measured_prefill(
+    tokens, measured_tok_s
+) -> None:
     model = PrefillCostModel.from_pair(*PAIR)
     predicted_tok_s = tokens / model.seconds(0, tokens)
     deviation = predicted_tok_s / measured_tok_s - 1.0
@@ -538,7 +544,7 @@ def test_calibration_is_skipped_when_the_operator_passed_coefficients():
     overridden by a measurement."""
     from types import SimpleNamespace
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.tiered_cpu_offload_connector import (
+    from vllm.distributed.kv_transfer.kv_connector.v1.tiered_cpu_offload_connector import (  # noqa: E501
         TieredCPUOffloadConnector,
     )
 
@@ -551,7 +557,10 @@ def test_calibration_is_skipped_when_the_operator_passed_coefficients():
     assert TieredCPUOffloadConnector.needs_prefill_calibration(fake(**both)) is True
     assert (
         TieredCPUOffloadConnector.needs_prefill_calibration(
-            fake(prefill_cost_polynomial={"default": [1e-3]}, prefill_cost_coefficients=None)
+            fake(
+                prefill_cost_polynomial={"default": [1e-3]},
+                prefill_cost_coefficients=None,
+            )
         )
         is False
     )
