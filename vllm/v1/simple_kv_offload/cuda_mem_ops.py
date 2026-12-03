@@ -202,12 +202,18 @@ def build_params(
     stream: torch.cuda.Stream,
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
+    # Validate the argument before touching the driver: a layer-order mismatch
+    # would otherwise be caught (or, under -O, not caught) after resolution.
+    if list(src_caches.keys()) != list(dst_caches.keys()):
+        raise ValueError(
+            "batch memcpy needs the same layers in the same order on both "
+            f"sides; src={list(src_caches.keys())} dst={list(dst_caches.keys())}"
+        )
+
     global _batch_memcpy
     if _batch_memcpy is None:
         _batch_memcpy = _resolve_batch_memcpy()
     _, num_attrs = _batch_memcpy
-
-    assert list(src_caches.keys()) == list(dst_caches.keys())
     src_tensors = list(src_caches.values())
     dst_tensors = list(dst_caches.values())
 

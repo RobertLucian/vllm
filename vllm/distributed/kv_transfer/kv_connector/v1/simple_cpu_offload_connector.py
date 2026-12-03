@@ -303,6 +303,13 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 spill=spill,
             )
 
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # Sleep mode remaps the KV cache on wake. Our host copies are addressed
+        # by block id, so a remap would leave them pointing at the wrong block
+        # -- and nothing tests that path yet. Say so rather than inherit True.
+        return False
+
     def _scheduler_manager_kwargs(self, extra_config: dict[str, Any]) -> dict[str, Any]:
         """Extra constructor arguments of `scheduler_manager_cls`."""
         return {}
