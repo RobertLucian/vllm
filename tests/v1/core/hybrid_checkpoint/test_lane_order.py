@@ -192,11 +192,12 @@ def test_a_lane_point_is_published_only_on_a_block_boundary(monkeypatch):
     engine = make_engine(True, BLOCK, num_blocks=40, ram_eviction="gdsf")
     tier = manager(engine)
     published: list[int] = []
-    monkeypatch.setattr(
-        tier,
-        "_register_point",
-        lambda unit, state, blocks=None: published.append(unit.num_tokens),
-    )
+    def record(unit, state, blocks=None):
+        # `_register_point` reports whether the point was adopted.
+        published.append(unit.num_tokens)
+        return True
+
+    monkeypatch.setattr(tier, "_register_point", record)
 
     def publish(num_tokens, request_id):
         unit = type("U", (), {"num_tokens": num_tokens})()

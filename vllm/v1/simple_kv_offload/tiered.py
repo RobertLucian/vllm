@@ -367,6 +367,7 @@ LANE_OUTCOMES = (
     "issue_dropped",  # the hit was taken but the request left, or 0 external
     "issue_no_pairs",  # the scheduler's blocks could not be paired with sources
     "issue_gone",  # a source left RAM between the lookup and the allocation
+    "publish_incomplete",  # a lane paired fewer block spaces than the point has
 )
 
 RESTORE_EVENT_TO_FIELD = {
@@ -1698,13 +1699,21 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         groups_touched: list[int] = []
         gone = 0
         for group_id, sources in enumerate(by_group):
-            if not sources or group_id >= len(ids):
+            if not sources:
+                continue
+            if group_id >= len(ids):
+                # No destination block for this block space: the lane would
+                # resume on a hole, so drop it whole below.
+                gone += 1
                 continue
             # Every source sits at the index the plan gave it: the pages of
             # the span in order, a state at the block its position falls in.
             dests = ids[group_id]
             for index, cpu_block in sources:
-                if cpu_block.is_null or index >= len(dests):
+                if cpu_block.is_null:
+                    continue
+                if index >= len(dests):
+                    gone += 1
                     continue
                 # The source has to still be in RAM: nothing pinned it between
                 # the lookup and this allocation. Both happen inside one
@@ -3301,7 +3310,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             blocks: dict[int, KVCacheBlock] = {}
             for group_id, gpu_block, _cpu_block in lane.pairs:
                 blocks.setdefault(group_id, gpu_block)
-            self._register_point(unit, lane.state, blocks or None)
+            if not self._register_point(unit, lane.state, blocks or None):
+                stats.lane_unpublishable += 1
+                self._lane_refused("publish_incomplete")
 
     def _lane_landed(self, request_id: str) -> None:
         """A lane hit's copy has landed: adopt the point's state again, and
@@ -3479,18 +3490,21 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         unit: _Unit | None,
         state: tuple[BlockHash, int] | None,
         blocks: dict[int, KVCacheBlock] | None = None,
-    ) -> None:
+    ) -> bool:
         """`_register_units`, from a resume point rather than a restore: a
-        lane hit's request is never restored (`_Lane`)."""
+        lane hit's request is never restored (`_Lane`).
+
+        False when the point was not adopted: a frontier that covers only some
+        of the unit's block spaces would restore a hole, not a prefix."""
         checkpoints = self._checkpoints
         if checkpoints is None:
-            return
+            return False
         if state is not None:
             key, num_tokens = state
             if checkpoints.complete(key) and key not in checkpoints.graph.units:
                 checkpoints.state_cached(key, num_tokens, None)
         if unit is None:
-            return
+            return False
         if blocks is None:
             pool = self._gpu_block_pool
             assert pool is not None
@@ -3501,14 +3515,21 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     make_block_hash_with_group_id(unit.key, group_id)
                 )
                 if block is None:
-                    return
+                    return False
                 blocks[group_id] = block
+        if any(group not in blocks for group in unit.groups):
+            # A lane can pair fewer block spaces than the point has (a trimmed
+            # allocation). Publishing that point claims state the slower tier
+            # never held, and the resume would restore a hole.
+            return False
         if checkpoints.frontiers.adopt(
             unit.key, unit.anchor, unit.num_tokens, unit.suffix, blocks
         ):
             checkpoints.state_cached(unit.key, unit.num_tokens, None)
             checkpoints.graph.leaves.add(unit.key)
             self.restore_stats.restored_frontiers += 1
+            return True
+        return False
 
     def update_state_after_alloc(
         self,

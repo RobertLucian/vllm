@@ -17,7 +17,12 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.request import Request
-from vllm.v1.simple_kv_offload.tiered import _REQUEUE_STEPS, TieredCPUOffloadScheduler
+from vllm.v1.simple_kv_offload.tiered import (
+    _REQUEUE_STEPS,
+    TieredCPUOffloadScheduler,
+    _Lane,
+    _Unit,
+)
 
 from .spec_device import Device, Engine
 from .test_speculative_frontiers import (
@@ -1067,3 +1072,70 @@ def test_chat_over_agrees_with_the_block_count_beside_it():
     assert policy._chat_cap == 0
     policy._chat_blocks = 5  # stale, as it is between evictions
     assert policy.chat_over() is (policy.chat_blocks() > 0)
+
+
+def test_a_lane_whose_pairs_miss_a_group_publishes_no_frontier():
+    """A lane re-registers the point it resumed from so later turns can resume
+    there too. If the lane's paired blocks cover only some of the unit's block
+    spaces (attention but not the Mamba state), publishing the point claims a
+    state that is not there, and a later resume restores a hole instead of a
+    prefix. The point must not be adopted.
+    """
+    engine = make_engine(False, BLOCK)
+    rotate(engine, sessions=2, turns=2)
+    tiered = manager(engine)
+    checkpoints = tiered._checkpoints
+    assert checkpoints is not None
+    pool = tiered._gpu_block_pool
+    assert pool is not None
+
+    unit = _Unit(
+        key=sha256(b"partial-frontier"),
+        anchor=None,
+        num_tokens=2 * BLOCK,
+        suffix=(),
+        groups=(0, 1),
+    )
+    before = len(checkpoints.frontiers.entries)
+    assert unit.key not in checkpoints.frontiers.entries
+
+    # Pair only the first block space, as a trimmed lane would.
+    partial = {0: pool.get_new_blocks(1)[0]}
+    assert set(partial) < set(unit.groups)
+
+    tiered._register_point(unit, None, partial)
+
+    assert unit.key not in checkpoints.frontiers.entries
+    assert len(checkpoints.frontiers.entries) == before
+
+
+def test_publishing_a_lane_that_paired_one_block_space_is_counted():
+    """The lane path must refuse a point whose pairs cover fewer block spaces
+    than the unit has, and say so: a silent skip here reads as "nothing to
+    publish" in every later investigation."""
+    engine = make_engine(False, BLOCK)
+    tiered = manager(engine)
+    pool = tiered._gpu_block_pool
+    assert pool is not None
+
+    unit = _Unit(
+        key=sha256(b"lane-partial"),
+        anchor=None,
+        num_tokens=2 * BLOCK,
+        suffix=(),
+        groups=(0, 1),
+    )
+    block = pool.get_new_blocks(1)[0]
+    tiered._lane_adopts["r0t0"] = _Lane(
+        num_tokens=unit.num_tokens,
+        frontier=unit,
+        state=None,
+        pairs=[(0, block, block)],
+        landed_step=1,
+    )
+    unpublished = tiered.restore_stats.lane_unpublishable
+
+    tiered._publish_lanes()
+
+    assert tiered.restore_stats.lane_unpublishable == unpublished + 1
+    assert tiered.restore_stats.lane_outcomes.get("publish_incomplete") == 1
