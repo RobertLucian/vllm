@@ -22,11 +22,11 @@ from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.scheduler import (
     _STEP_PAST_BUDGET,
     _STEP_PAST_STARVE_PASSES,
+    Scheduler,
 )
-from vllm.v1.core.sched.scheduler import Scheduler
 
-from .hybrid_checkpoint.test_tiered_cpu_tier import BLOCK
 from .hybrid_checkpoint.test_speculative_frontiers import DRAFTS, speculative_config
+from .hybrid_checkpoint.test_tiered_cpu_tier import BLOCK
 from .hybrid_checkpoint.utils import (
     add_request,
     make_hybrid_scheduler,

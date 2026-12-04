@@ -90,6 +90,7 @@ steps:
     - tests/v1/executor
     - tests/v1/kv_offload
     - tests/v1/simple_kv_offload
+    - tests/v1/hybrid_gpu
     - tests/v1/worker
     - tests/v1/streaming_input
     - tests/v1/kv_connector/unit
@@ -99,6 +100,8 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s -m 'not cpu_test' v1/core
+    # The GPU-tier harness: one concern per script, each a real CUDA window.
+    - pytest -v -s -m 'not cpu_test' v1/hybrid_gpu
   mirror:
     amd:
       automatic_shard: true

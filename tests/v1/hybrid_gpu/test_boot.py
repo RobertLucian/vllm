@@ -35,7 +35,7 @@ def test_boots_and_resumes(engine, record_property):
     record_property("kv_groups", len(probe.group_block_sizes))
     if spec.connector != "none":
         record_property("block_bytes_per_rank", probe.block_bytes())
-    free, total = torch.cuda.mem_get_info()
+    free, total = torch.accelerator.mem_get_info()
     record_property("gpu_free_gib", round(free / 2**30, 2))
 
     session = Session.start(

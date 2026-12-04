@@ -79,5 +79,6 @@ def test_agents_behind_a_refused_head_still_run(engine, record_property):
     assert turns, "no turn finished in the window"
     assert not short, (
         f"{len(short)} of {len(turns)} turns resumed short (session, floor, "
-        f"resumed): {[(t.session, t.floor, t.result.num_cached_tokens) for t in short[:8]]}"
+        "resumed): "
+        f"{[(t.session, t.floor, t.result.num_cached_tokens) for t in short[:8]]}"
     )

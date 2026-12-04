@@ -14,13 +14,13 @@ left cached):
   goes only when no live session owns its key or its owner is the one
   evicted. A conversation's next turn supersedes the session it resumed: the
   older session retires, and what only it owned goes first.
-- Value: ``stamp + (1 + f) * gain / size`` of its last segment, ``stamp``
+- Value: `stamp + (1 + f) * gain / size` of its last segment, `stamp`
   the clock (the last evicted value) when the session was last used,
-  ``gain`` the seconds the segment saves (``PrefillCostModel``, growing with
+  `gain` the seconds the segment saves (`PrefillCostModel`, growing with
   context): from the point before the deepest point it resumes at with
   blocks of either tier (or the deepest point it shares with other
-  sessions) to that point, ``size`` its exclusive blocks in both tiers in the
-  segment, and ``f`` its resumes, halved every half-life. A session's points
+  sessions) to that point, `size` its exclusive blocks in both tiers in the
+  segment, and `f` its resumes, halved every half-life. A session's points
   thin out below its latest turns (a loop's start, then nothing): its tail
   costs a turn to recompute, the segment under its first point the whole
   prefill, so sessions give up their tails before any loses its prefix.
@@ -50,12 +50,12 @@ left cached):
   cutoff is where the next segment's value crosses the cheapest other
   candidate's -- a crossover, not a knob.
 - A chat class: a chat session's blocks stay in the tier for
-  ``chat_resident_s`` after its last turn, so the next turn of a conversation
+  `chat_resident_s` after its last turn, so the next turn of a conversation
   resumes instead of re-reading it, and its frequency keeps decaying, so past
   the window it competes on value like any other session. The class holds at
-  most ``chat_pool_fraction`` of the tier: under that share nothing is
+  most `chat_pool_fraction` of the tier: under that share nothing is
   reserved, so agents borrow whatever the chats do not use, and over it the
-  class's oldest turns go first (``_CHAT_OVER_SCORE``), so a chat flood
+  class's oldest turns go first (`_CHAT_OVER_SCORE`), so a chat flood
   cannot own the tier.
 """
 
@@ -775,7 +775,7 @@ class RamGreedyDualSizeFrequency:
         walk. `gone` is what earlier victims already took, so a session that
         gave its tail is priced on what is its tail now.
 
-        Cost is ``stamp + (1 + freq) * seconds(segment) / blocks(segment)``:
+        Cost is `stamp + (1 + freq) * seconds(segment) / blocks(segment)`:
         the aging GreedyDual gives it a floor that rises with the clock,
         `freq` the resumes its value is multiplied by, and the fraction the
         seconds its segment saves per block freed. The cheapest session goes

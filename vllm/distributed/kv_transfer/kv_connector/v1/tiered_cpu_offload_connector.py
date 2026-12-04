@@ -3,56 +3,56 @@
 """TieredCPUOffloadConnector: a RAM tier that extends VRAM.
 
 One connector owns everything that moves KV between VRAM and RAM:
-- What leaves VRAM: the GPU prefix cache's LRU order (``--prefix-cache-eviction
-  lru``, required), except that what queued requests resume from goes last,
+- What leaves VRAM: the GPU prefix cache's LRU order (`--prefix-cache-eviction
+  lru`, required), except that what queued requests resume from goes last,
   in either tier.
 - How it leaves: copied to RAM before the GPU may drop it, with the other
   groups' blocks under the same keys (SimpleCPU's lazy walk and spill guard),
-  ``copy_ahead_blocks`` at the eviction end ahead of need. Recurrent states at
+  `copy_ahead_blocks` at the eviction end ahead of need. Recurrent states at
   block boundaries are copied only where live sessions resume, where shared
   prefixes end (a system prompt sessions start with), and every
-  ``ram_state_spacing_blocks`` blocks if set; with ``prune_gpu_states``
+  `ram_state_spacing_blocks` blocks if set; with `prune_gpu_states`
   (default) the GPU releases the others when a request finishes.
-- What leaves RAM: ``ram_eviction`` (``lru`` or ``gdsf``).
+- What leaves RAM: `ram_eviction` (`lru` or `gdsf`).
 - How it comes back: restored into the GPU prefix cache before the request's
   lookup, which then hits it like any GPU-resident prefix
   (vllm/v1/simple_kv_offload/tiered.py).
 
-Configuration (``kv_connector_extra_config``): SimpleCPU's ``cpu_bytes_to_use``
-/ ``num_cpu_blocks``, plus ``ram_eviction``, ``prefill_cost_coefficients``
-(``[D, E]``, seconds per token and per token per 100k of context, used by
-``gdsf``), ``frequency_half_life_seconds``, ``ram_state_spacing_blocks``
-(default 0, off), ``prune_gpu_states`` (default true),
-``copy_ahead_blocks`` (default 0: the lazy walk's own target),
-``restore_chunk_blocks`` (default 16: a restore the GPU lacks room for loads
+Configuration (`kv_connector_extra_config`): SimpleCPU's `cpu_bytes_to_use`
+/ `num_cpu_blocks`, plus `ram_eviction`, `prefill_cost_coefficients`
+(`[D, E]`, seconds per token and per token per 100k of context, used by
+`gdsf`), `frequency_half_life_seconds`, `ram_state_spacing_blocks`
+(default 0, off), `prune_gpu_states` (default true),
+`copy_ahead_blocks` (default 0: the lazy walk's own target),
+`restore_chunk_blocks` (default 16: a restore the GPU lacks room for loads
 in chunks of this many blocks, a swap; 0 restores whole),
-``spill`` (default ``walk``: the lazy walk copies a block ahead of its
+`spill` (default `walk`: the lazy walk copies a block ahead of its
 eviction, and the GPU reuses it once the copy is acknowledged, which holds
-allocations for scheduling passes; ``inline``: a block RAM lacks is copied
+allocations for scheduling passes; `inline`: a block RAM lacks is copied
 in the step that reuses it, ordered on the device before anything in that
 step writes it, so nothing is held or acknowledged; RAM in host memory
 only),
-``ram_ladder_blocks`` (default 8: a session keeps a state per doubling
+`ram_ladder_blocks` (default 8: a session keeps a state per doubling
 stretch from this many blocks back from its end, so RAM evicts its tail down
 to a rung, not all of it; 0, off),
-``chat_resident_s`` (default 86400: a chat session's blocks stay in the tier
+`chat_resident_s` (default 86400: a chat session's blocks stay in the tier
 this long after its last turn, so the conversation's next turn resumes
-instead of re-reading; 0, off) and ``chat_pool_fraction`` (default 0.15: the
+instead of re-reading; 0, off) and `chat_pool_fraction` (default 0.15: the
 share of the RAM tier the chat class may hold, its oldest turns going first
 once it is over it, the rest borrowable by agents),
-``max_outstanding_store_bytes`` (default 0: an eighth of the host tier; the
+`max_outstanding_store_bytes` (default 0: an eighth of the host tier; the
 demoter's GPU->RAM copies in flight at once, the walk stopping when the copy
-road is full) and ``abandon_gap_multiplier`` /
-``abandon_floor_seconds`` (default 2.5 / 30: RAM GDSF evicts a session idle
+road is full) and `abandon_gap_multiplier` /
+`abandon_floor_seconds` (default 2.5 / 30: RAM GDSF evicts a session idle
 that many times its turn gap, at least the floor, before any live one; 0,
-off), ``admission`` (default ``legacy``; ``pack``, ``pass``: window T, 2026-11-24,
+off), `admission` (default `legacy`; `pack`, `pass`: window T, 2026-11-24,
 had pack below legacy at TP 2) and
-``claim_after_seconds`` (default 1), ``bounded_search`` (default true: a
+`claim_after_seconds` (default 1), `bounded_search` (default true: a
 lookup searches no deeper than the restore gain it checks; false walks the
-whole session), ``verify_search`` (default false: each bounded lookup is
-checked against the whole walk, for tests), ``log_restores`` (default false:
+whole session), `verify_search` (default false: each bounded lookup is
+checked against the whole walk, for tests), `log_restores` (default false:
 each restore's start, landing and admission logged at INFO, else DEBUG) and
-``summary_log_seconds`` (default 60: a summary line at most this often after
+`summary_log_seconds` (default 60: a summary line at most this often after
 activity; 0, off).
 """
 

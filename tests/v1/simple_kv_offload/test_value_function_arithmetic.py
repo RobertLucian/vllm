@@ -7,6 +7,7 @@ The suite used to assert only shapes (hasattr, signatures, source text), so a
 """
 
 import types
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -31,15 +32,23 @@ def _policy() -> RamGreedyDualSizeFrequency:
     )
 
 
-def _session(*, stamp: float, freq: float, key: bytes = b"k") -> _Session:
+def _session(*, stamp: float, freq: float, key: "BlockHash | None" = None) -> _Session:
     return _Session(
-        key=key, end=1, units=[(1, b"u")], stamp=stamp, freq=freq, freq_at=0.0
+        key=key if key is not None else cast("BlockHash", b"k"),
+        end=1,
+        units=[(1, cast("BlockHash", b"u"))],
+        stamp=stamp,
+        freq=freq,
+        freq_at=0.0,
     )
 
 
 def _walk(*, gain_last: float, size_last: int) -> _Walk:
     return _Walk(
-        gain=gain_last, gain_last=gain_last, size_last=size_last, live=[[object()]]
+        gain=gain_last,
+        gain_last=gain_last,
+        size_last=size_last,
+        live=[[cast("KVCacheBlock", object())]],
     )
 
 
@@ -61,8 +70,8 @@ def test_the_higher_value_session_is_evicted_last(monkeypatch):
     """Same stamp, different value: the cheaper session goes first."""
     policy = _policy()
     now = 0.0
-    cheap = _session(stamp=1.0, freq=0.0, key=b"cheap")
-    dear = _session(stamp=1.0, freq=0.0, key=b"dear")
+    cheap = _session(stamp=1.0, freq=0.0, key=cast("BlockHash", b"cheap"))
+    dear = _session(stamp=1.0, freq=0.0, key=cast("BlockHash", b"dear"))
 
     walks = {
         cheap.key: _walk(gain_last=2.0, size_last=4),
@@ -71,3 +80,8 @@ def test_the_higher_value_session_is_evicted_last(monkeypatch):
     monkeypatch.setattr(policy, "_walk", lambda session, gone=(): walks[session.key])
 
     assert policy._score(cheap, now=now) < policy._score(dear, now=now)
+
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import BlockHash

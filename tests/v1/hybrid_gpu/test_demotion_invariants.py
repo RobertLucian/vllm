@@ -112,7 +112,5 @@ def test_demotion_invariants(engine, record_property):
         ram_ids.append(block.block_id)
         gpu_ids.append(twin.block_id)
     assert ram_ids, "no RAM block has a GPU twin: nothing was demoted"
-    assert max(seen.values()) == 1, {
-        k: n for k, n in seen.items() if n > 1
-    }
+    assert max(seen.values()) == 1, {k: n for k, n in seen.items() if n > 1}
     assert probe.digests("ram", ram_ids) == probe.digests("gpu", gpu_ids)

@@ -801,10 +801,7 @@ class Scheduler(SchedulerInterface):
             and self.num_sampled_tokens_per_step > 0
             and num_new_tokens == 1
             and hit_tokens > 0
-            and hit_tokens
-            + 1
-            + self.num_spec_tokens
-            + self.num_sampled_tokens_per_step
+            and hit_tokens + 1 + self.num_spec_tokens + self.num_sampled_tokens_per_step
             <= self.max_model_len
         )
         if padded:

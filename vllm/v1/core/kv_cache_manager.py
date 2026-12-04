@@ -702,9 +702,7 @@ class KVCacheManager:
             ]
             need = required_blocks - len(touched)
             if need > 0:
-                safe = self.block_pool.num_spill_safe_free_blocks(
-                    need + claim, touched
-                )
+                safe = self.block_pool.num_spill_safe_free_blocks(need + claim, touched)
                 if safe < need + claim:
                     if safe >= need:
                         # Enough for itself, not beyond the claimed room.

@@ -47,13 +47,13 @@ def _push_to_ram(llm, probe: Probe, spec: EngineSpec, sessions: list[Session]) -
     """Run filler prompts until every session has a page the GPU dropped:
     its next turn needs RAM. The fillers used."""
     fa_group = probe.full_attention_group_ids[0]
-    used = 0
-    for filler in fillers(11, _MAX_FILLERS, 8, spec.model.vocab_size, probe.block_size):
+    for used, filler in enumerate(
+        fillers(11, _MAX_FILLERS, 8, spec.model.vocab_size, probe.block_size)
+    ):
         if all(None in probe.block_ids(s.sequence, fa_group, "gpu") for s in sessions):
             return used
         run(llm, [filler])
         probe.wait_for_copies()
-        used += 1
     pytest.fail(
         f"{_MAX_FILLERS} fillers left sessions on the GPU: "
         f"{[str(probe.residency(s.sequence)) for s in sessions]}"

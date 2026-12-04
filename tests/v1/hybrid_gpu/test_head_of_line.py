@@ -127,9 +127,7 @@ class _Watch:
         self.watch_s += time.monotonic() - begun
 
     @staticmethod
-    def _why(
-        request_id: str, restores: dict | None, reasons: dict[str, str]
-    ) -> str:
+    def _why(request_id: str, restores: dict | None, reasons: dict[str, str]) -> str:
         if restores is None:
             return "other"
         restore = restores.get(request_id)

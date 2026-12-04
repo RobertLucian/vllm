@@ -375,8 +375,8 @@ class SimpleCPUOffloadWorker:
             self._spill_done = torch.Event()
         # The device's context and compute stream, whichever thread calls
         # (the copy thread sets its own once: `DmaCopyBackend._copy_loop`).
-        with torch.cuda.device(self.device):
-            compute_stream = torch.cuda.current_stream()
+        with torch.accelerator.device(self.device):
+            compute_stream = torch.accelerator.current_stream()
             self._spill_start.record(compute_stream)
             self.store_stream.wait_event(self._spill_start)
             backend.copy_now(metadata.spill_gpu_blocks, metadata.spill_cpu_blocks)

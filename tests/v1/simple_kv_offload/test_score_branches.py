@@ -8,6 +8,7 @@ untested, so swapping any two changed nothing the suite could see.
 """
 
 import types
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -37,7 +38,12 @@ def _policy(**kwargs) -> RamGreedyDualSizeFrequency:
 
 def _session(chat: bool = False, freq: float = 0.0, freq_at: float = 0.0) -> _Session:
     return _Session(
-        key=b"k", end=1, units=[(1, b"u")], chat=chat, freq=freq, freq_at=freq_at
+        key=cast("BlockHash", b"k"),
+        end=1,
+        units=[(1, cast("BlockHash", b"u"))],
+        chat=chat,
+        freq=freq,
+        freq_at=freq_at,
     )
 
 
@@ -45,7 +51,11 @@ def test_a_dead_segment_is_priced_before_every_session(monkeypatch):
     """RAM blocks nothing reads go first, whatever anyone is worth."""
     policy = _policy()
     walk = _Walk(
-        gain=9.0, gain_last=9.0, size_last=1, live=[[object()]], dead=[object()]
+        gain=9.0,
+        gain_last=9.0,
+        size_last=1,
+        live=[[cast("KVCacheBlock", object())]],
+        dead=[cast("KVCacheBlock", object())],
     )
     monkeypatch.setattr(policy, "_walk", lambda session, gone=(): walk)
 
@@ -59,7 +69,9 @@ def test_a_session_with_nothing_exclusive_is_retired(monkeypatch):
     monkeypatch.setattr(
         policy,
         "_walk",
-        lambda session, gone=(): _Walk(gain_last=0.0, size_last=1, live=[[object()]]),
+        lambda session, gone=(): _Walk(
+            gain_last=0.0, size_last=1, live=[[cast("KVCacheBlock", object())]]
+        ),
     )
     session = _session()
 
@@ -82,7 +94,9 @@ def test_a_chat_class_over_its_share_goes_first_oldest_at_the_smallest_score(
     monkeypatch.setattr(
         policy,
         "_walk",
-        lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]]),
+        lambda session, gone=(): _Walk(
+            gain_last=4.0, size_last=1, live=[[cast("KVCacheBlock", object())]]
+        ),
     )
     policy._chat_blocks = policy._chat_cap + 1
     now = 100.0
@@ -105,8 +119,15 @@ def test_a_chat_inside_its_window_is_resident(monkeypatch):
     monkeypatch.setattr(
         policy,
         "_walk",
-        lambda session, gone=(): _Walk(gain_last=4.0, size_last=1, live=[[object()]]),
+        lambda session, gone=(): _Walk(
+            gain_last=4.0, size_last=1, live=[[cast("KVCacheBlock", object())]]
+        ),
     )
     policy._chat_blocks = 1  # under the cap
 
     assert policy._score(_session(chat=True, freq_at=90.0), now=100.0) == float("inf")
+
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import BlockHash

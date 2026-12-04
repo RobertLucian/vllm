@@ -328,7 +328,7 @@ def test_the_model_is_within_tolerance_of_measured_prefill(
 
 
 def test_a_pair_in_the_per_group_form_is_caught() -> None:
-    """The mis-configuration this gate is for: the pair's `e` means "per
+    """The misconfiguration this gate is for: the pair's `e` means "per
     100,000 tokens of position", the per-group form's `c1` is per token, so
     the pair copied into it is a million-fold steeper and misses every depth
     by orders of magnitude."""
@@ -492,7 +492,8 @@ def test_the_printed_block_round_trips_into_the_flag():
     """The whole point of printing is that the next run can pin the fit, so the
     command must reproduce the same model."""
     import json
-    import re
+
+    import regex as re
 
     fit = fit_prefill_cost(_curve(7.4893e-04, 6.4382e-09))
     report = fit.report(elapsed_s=2.5, recurrent_groups=(1, 2))
