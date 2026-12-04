@@ -729,3 +729,33 @@ def test_measure_what_the_duplicate_kind_costs():
         f"free_now={ram.pool.get_num_free_blocks()}"
     )
     assert total[0] + total[1] > 0, "no victim was taken at all"
+
+
+def test_a_redundant_copy_is_marked_and_taken_in_the_same_pass():
+    """The mark and the take happen in one pass, so the age recorded is 0.
+
+    That is the honest limit of marking on the policy side: `_take_duplicates`
+    is the only place the policy sees `gpu_keeps`, and it takes everything it
+    marks until the request is filled. A real age needs the mark at the moment
+    the key returns to the GPU -- the landing path in `tiered.py`, not here.
+    """
+    ram = Ram(num_blocks=4)
+    ram.time = 0.0
+    session = Session("a", 4 * BLOCK, ())
+    ram.add(session)
+    ram.gpu.update(key for key, _ in session.blocks())  # a restore landed
+
+    before_count = ram.policy.stats.reclaim_age_count
+    assert not ram.policy._reclaimable, "nothing marked before any pressure"
+
+    ram.time = 1.0
+    ram.policy._fresh.clear()
+    ram.policy._fresher.clear()
+    held = ram.pool.get_new_blocks(1)
+
+    # Taken under pressure, counted once, and the age is the same pass: 0.
+    assert ram.policy.stats.reclaim_age_count == before_count + 1
+    assert ram.policy.stats.reclaim_age_sum_s == 0.0
+    assert ram.policy.stats.duplicates >= 1
+    assert not ram.policy._reclaimable
+    ram.pool.free_blocks(held)

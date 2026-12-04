@@ -160,6 +160,12 @@ class RamEvictionStats:
     dead: int = 0
     # RAM copies of blocks the GPU kept.
     duplicates: int = 0
+    # How long those copies sat reclaimable before they were taken: a copy is
+    # marked the step its key returns to the GPU (`_reclaimable`) and reaped
+    # only under pressure. The sum and count are the age distribution; a large
+    # mean is capacity spent on redundancy, a small one is churn.
+    reclaim_age_sum_s: float = 0.0
+    reclaim_age_count: int = 0
     # Blocks queued requests resume from (`queued`): nothing else could go.
     queued: int = 0
     # Of all the above, copies of GPU blocks about to leave (`leaving`):
@@ -264,6 +270,11 @@ class RamGreedyDualSizeFrequency:
         # ranked again then.
         self._chat_blocks = 0
         self._chat_over = False
+        # Block ids whose RAM copy is redundant: the GPU holds the key again, so
+        # the copy is free to reclaim. Marked, not freed -- a session that needs
+        # the key back resumes from it instead of prefilling, and the copy is
+        # taken at the next pressure before any session is charged.
+        self._reclaimable: dict[int, float] = {}
         self.on_gpu = on_gpu
         self.gpu_keeps = gpu_keeps
         # Copies of GPU blocks about to leave, which the GPU waits for to drop
@@ -1180,13 +1191,23 @@ class RamGreedyDualSizeFrequency:
             return
         keeps = self.gpu_keeps()
         extra = self.pool.cached_block_hashes_by_block
+        now = self.now()
         for block in self.pool.free_block_queue.iter_blocks_after(None):
             if block.block_hash is None:
                 continue
             keys = (block.block_hash, *extra.get(block.block_id, ()))
             # Also a queued request's: the GPU block it copies stays.
-            if all(keeps(key) for key in keys) and take(block, even_queued=True):
+            if not all(keeps(key) for key in keys):
+                continue
+            # Redundant from now on: mark it. The mark survives passes in which
+            # there was no room for it, so the age is the whole time the copy
+            # was reclaimable, not just the pass that took it.
+            since = self._reclaimable.setdefault(block.block_id, now)
+            if take(block, even_queued=True):
                 self.stats.duplicates += 1
+                self.stats.reclaim_age_sum_s += now - since
+                self.stats.reclaim_age_count += 1
+                del self._reclaimable[block.block_id]
                 if len(victims) >= num_blocks:
                     return
 
