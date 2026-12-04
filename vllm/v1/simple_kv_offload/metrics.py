@@ -84,6 +84,8 @@ class TieredMetricName:
     RESUMES_BY_RECOMPUTE = "vllm:tiered_kv_resumes_by_recompute_total"
     RAM_FRONTIERS = "vllm:tiered_kv_ram_frontiers"
     RAM_EVICTIONS = "vllm:tiered_kv_ram_evictions_total"
+    RAM_RECLAIMS = "vllm:tiered_kv_ram_reclaims_total"
+    RAM_RECLAIM_AGE_MS = "vllm:tiered_kv_ram_reclaim_age_ms_total"
     GPU_STATES_PRUNED = "vllm:tiered_kv_gpu_states_pruned_total"
     GPU_STATE_PRUNES = "vllm:tiered_kv_gpu_state_prunes_total"
     GPU_STATE_BLOCKS = "vllm:tiered_kv_gpu_state_blocks"
@@ -449,6 +451,21 @@ class TieredCPUOffloadPromMetrics(SimpleCPUOffloadPromMetrics):
                 _MetricType.COUNTER,
                 "Blocks the RAM tier evicted, by the kind of unit they held.",
                 ["kind"],
+            ),
+            (
+                TieredMetricName.RAM_RECLAIMS,
+                _MetricType.COUNTER,
+                "RAM copies reclaimed after their key returned to the GPU.",
+                [],
+            ),
+            (
+                TieredMetricName.RAM_RECLAIM_AGE_MS,
+                _MetricType.COUNTER,
+                (
+                    "Total milliseconds RAM copies sat reclaimable before being "
+                    "taken. Divide by tiered_kv_ram_reclaims_total for the mean."
+                ),
+                [],
             ),
             (
                 TieredMetricName.RAM_FRONTIERS,

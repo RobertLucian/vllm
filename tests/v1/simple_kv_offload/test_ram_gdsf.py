@@ -759,3 +759,34 @@ def test_a_redundant_copy_is_marked_and_taken_in_the_same_pass():
     assert ram.policy.stats.duplicates >= 1
     assert not ram.policy._reclaimable
     ram.pool.free_blocks(held)
+
+
+def test_a_copy_marked_at_landing_records_a_real_age_when_reclaimed():
+    """`mark_reclaimable` is what the landing path calls: the GPU holds the key
+    again, so the RAM copy is redundant but kept. The age between that mark and
+    the reclaim is the number that says whether the tier is spending capacity on
+    redundancy (large age) or just churning (small)."""
+    ram = Ram(num_blocks=4)
+    ram.time = 0.0
+    session = Session("a", 4 * BLOCK, ())
+    ram.add(session)
+    blocks = [
+        b for b in ram.pool.free_block_queue.iter_blocks_after(None) if b.block_id
+    ]
+    ram.gpu.update(key for key, _ in session.blocks())
+
+    ram.time = 10.0
+    ram.policy.mark_reclaimable(blocks)  # what `_lane_landed` does
+    assert ram.policy._reclaimable, "the copies are marked, not freed"
+
+    ram.time = 40.0
+    before_count = ram.policy.stats.reclaim_age_count
+    before_sum = ram.policy.stats.reclaim_age_sum_s
+    ram.policy._fresh.clear()
+    ram.policy._fresher.clear()
+    held = ram.pool.get_new_blocks(1)
+
+    assert ram.policy.stats.reclaim_age_count == before_count + 1
+    # The age is 30 s, not 0: the mark happened at landing, not at eviction.
+    assert ram.policy.stats.reclaim_age_sum_s >= before_sum + 30.0
+    ram.pool.free_blocks(held)

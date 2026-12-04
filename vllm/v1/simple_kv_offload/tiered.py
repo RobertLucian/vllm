@@ -1770,6 +1770,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         """A hit the request never took (it left, or was looked up again):
         its RAM pin goes back."""
         lane = self._lanes.pop(request_id, None)
+        if lane is not None and self.ram_policy is not None:
+            # The copy landed: the GPU holds these keys now, so their RAM
+            # copies are redundant but kept (`mark_reclaimable`).
+            self.ram_policy.mark_reclaimable(cpu for _group, _gpu, cpu in lane.pairs)
         pending = self._pending_cpu_hits.pop(request_id, None)
         if pending is not None:
             self._free_pending_cpu_hit(pending)
@@ -4588,6 +4592,14 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     stats.increase_counter(
                         TieredMetricName.RAM_EVICTIONS, delta, (kind,)
                     )
+            reclaims = current.reclaim_age_count - previous.reclaim_age_count
+            if reclaims > 0:
+                stats.increase_counter(TieredMetricName.RAM_RECLAIMS, reclaims)
+                age_ms = int(
+                    (current.reclaim_age_sum_s - previous.reclaim_age_sum_s) * 1000
+                )
+                if age_ms > 0:
+                    stats.increase_counter(TieredMetricName.RAM_RECLAIM_AGE_MS, age_ms)
             self._ram_evictions_snapshot = replace(current, counts={})
         for event, count in self.ladder_events.items():
             delta = count - self._ladder_events_snapshot[event]

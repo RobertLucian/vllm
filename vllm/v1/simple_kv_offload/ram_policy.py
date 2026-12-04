@@ -1176,6 +1176,21 @@ class RamGreedyDualSizeFrequency:
             if score != float("inf"):
                 heapq.heappush(self.heap, (score, session.version, key))
 
+    def mark_reclaimable(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Mark the RAM copies of keys the GPU holds again: free to reclaim.
+
+        Called when a restore lands, which is the moment the redundancy begins
+        (the GPU now has these blocks). The copies are **kept**, so a session
+        that needs a key back resumes from RAM instead of prefilling, and they
+        are taken at the next pressure before any live session is charged
+        (`_take_duplicates`). The mark time is what `reclaim_age_*` measures.
+        """
+        now = self.now()
+        for block in blocks:
+            if block.is_null or block.block_id in self._reclaimable:
+                continue
+            self._reclaimable[block.block_id] = now
+
     def _take_duplicates(
         self,
         take: Callable[..., bool],
