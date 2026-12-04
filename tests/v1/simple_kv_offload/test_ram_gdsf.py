@@ -81,6 +81,9 @@ class Ram:
             block_size=BLOCK,
             half_life_s=HALF_LIFE,
             on_gpu=self.gpu.__contains__,
+            # Production passes this (`tiered.py:1025`); without it
+            # `_take_duplicates` returns early and duplicates are unreachable.
+            gpu_keeps=lambda: self.gpu.__contains__,
             now=lambda: self.time,
             **chat,
         )
@@ -663,3 +666,66 @@ def test_a_chat_flood_is_capped_oldest_first():
     assert not ram.held(c1)
     assert len(ram.held(c2)) > len(ram.held(c1))
     assert ram.whole(b)
+
+
+def _kinds(stats) -> dict[str, int]:
+    return {
+        "orphans": stats.orphans,
+        "duplicates": stats.duplicates,
+        "session_blocks": stats.session_blocks,
+        "dead": stats.dead,
+        "queued": stats.queued,
+        "unranked": stats.unranked,
+    }
+
+
+def test_measure_what_the_duplicate_kind_costs():
+    """S1 of the duplicate plan: a measurement, not an assertion.
+
+    The live pod reports 75% of RAM evictions as `duplicate` -- copies of blocks
+    the GPU still keeps. This measures the age at which such a copy is taken
+    (waste if large, churn if small) and whether a duplicate pass ever also
+    charges a live session.
+    """
+    ram = Ram(num_blocks=8)
+    ram.time = 0.0
+    print("\nround  age_at_evict  duplicates  session_blocks")
+    ages: list[float] = []
+    total = [0, 0]
+    for round_no in range(5):
+        session = Session(f"s{round_no}", 2 * BLOCK, ())
+        ram.add(session)
+        ram.time += 1.0
+        # The turn resumed: the GPU holds these keys again, so the RAM copies
+        # are redundant from here on.
+        ram.gpu.update(key for key, _ in session.blocks())
+        waited = float(round_no + 1)
+        ram.time += waited
+
+        before = _kinds(ram.policy.stats)
+        # Pressure WITHOUT storing: allocating makes the pool evict and
+        # manufactures no unowned "fresh" blocks for `_take_orphans` to prefer
+        # (storing a filler, what `evict` does, hides the duplicate path).
+        ram.policy._fresh.clear()
+        ram.policy._fresher.clear()
+        held = ram.pool.get_new_blocks(2)
+        after = _kinds(ram.policy.stats)
+        dup = after["duplicates"] - before["duplicates"]
+        ses = after["session_blocks"] - before["session_blocks"]
+        taken = {k: v - before[k] for k, v in after.items() if v != before[k]}
+        total[0] += dup
+        total[1] += ses
+        total[1] += taken.get("orphans", 0)
+        if dup:
+            ages.append(waited)
+        print(f"{round_no:>5}  {waited:>12.1f}  {dup:>10}  {ses:>14}   {taken}")
+        ram.pool.free_blocks(held)
+
+    ages.sort()
+    median = ages[len(ages) // 2] if ages else 0.0
+    print(
+        f"total: duplicates={total[0]} session_blocks={total[1]} "
+        f"median_age_of_duplicate={median:.1f} steps "
+        f"free_now={ram.pool.get_num_free_blocks()}"
+    )
+    assert total[0] + total[1] > 0, "no victim was taken at all"
