@@ -123,12 +123,23 @@ A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spil
 
 ## Provenance
 
-The checkpoint machinery this document describes has two authors. The recovery units, the frontier index,
-the GreedyDual-Size scorer, the prefill cost model and the `CachedBlockEvictionPolicy` protocol come from an
-unmerged branch by Chen Cheng (`ischencheng/vllm`, 4 commits, 51 files). The host tier, the `LowerKVTier`
-and `SpillGuard` protocols, the three connector hooks, the asynchronous return lane and the scheduler
-priority policy are the work of this branch's 83 commits. The split matters for review: the two halves can
-land in either order, and either way the commits keep their original authorship.
+The two halves have different authors, and the boundary is not where the file layout suggests.
+
+**Foundation (Chen Cheng, `ischencheng/vllm`, 4 commits, 51 files).** The `hybrid_checkpoint` package
+skeleton — `units.py`, `keys.py`, `frontier.py`, `manager.py`, `speculative.py` — GreedyDual-Size scoring
+(`L + gain / size`), the `CachedBlockEvictionPolicy` protocol on `BlockPool`, and the Mamba spec-decode state
+machinery.
+
+**This branch (83 commits).** Everything that turns that into what this document describes: the
+**frequency term and its half-life decay** (`fb359b264`, the *F* in GDS-F), lower-tier awareness
+(`LowerKVTier`), the per-group prefill polynomial with its least-squares fit and startup calibration
+(seven of `cost.py`'s eight commits), the `SpillGuard` protocol and `block_pool.spill_guard`, the three
+connector hooks, the tiered connector with its RAM policy and return lane, and the scheduler priority
+policy.
+
+Two files of the package (`__init__.py`, `keys.py`) are exclusively the foundation's; the other six he
+created and this branch extended — 14 of the 83 commits touch `hybrid_checkpoint/`. Either half can land
+first; commits keep their original authorship.
 
 ## Tiered host memory
 
