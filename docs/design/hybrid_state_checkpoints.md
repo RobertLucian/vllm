@@ -123,23 +123,24 @@ A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spil
 
 ## Provenance
 
-The two halves have different authors, and the boundary is not where the file layout suggests.
+Verified against commits. The boundary is not where the file layout suggests.
 
-**Foundation (Chen Cheng, `ischencheng/vllm`, 4 commits, 51 files).** The `hybrid_checkpoint` package
-skeleton — `units.py`, `keys.py`, `frontier.py`, `manager.py`, `speculative.py` — GreedyDual-Size scoring
-(`L + gain / size`), the `CachedBlockEvictionPolicy` protocol on `BlockPool`, and the Mamba spec-decode state
-machinery.
+**Foundation — Chen Cheng (`ischencheng/vllm`), 4 commits, 51 files, +5 710 / −19.** The
+`hybrid_checkpoint` package skeleton (`units.py`, `keys.py`, `frontier.py`, `manager.py`, `speculative.py`),
+GreedyDual-Size scoring (`L + gain / size`), the `CachedBlockEvictionPolicy` protocol on `BlockPool`, the
+Mamba spec-decode state machinery (`model_states/mamba_hybrid.py`, `spec_decode/*`, `mamba_utils.py`) and
+six test files. Commits: `05e6e18f0` (34 files), `d5db77b5c` (7), `c19296d49` (1), `d2a381563` (25). It
+lives on his branches `feat/hybrid-state-frontier-checkpoint` and `feat/hybrid-state-spec-decode`; a third,
+`feat/hybrid-state-kv-events`, is not part of this work.
 
-**This branch (83 commits).** Everything that turns that into what this document describes: the
-**frequency term and its half-life decay** (`fb359b264`, the *F* in GDS-F), lower-tier awareness
-(`LowerKVTier`), the per-group prefill polynomial with its least-squares fit and startup calibration
-(seven of `cost.py`'s eight commits), the `SpillGuard` protocol and `block_pool.spill_guard`, the three
-connector hooks, the tiered connector with its RAM policy and return lane, and the scheduler priority
-policy.
+**This branch — 83 commits.** Everything that makes the above do what this document describes: the
+frequency term and its half-life decay (`fb359b264`, the *F* in GDS-F), lower-tier awareness (`f9de71bda`),
+the per-group prefill polynomial with its fit and startup calibration (7 of `cost.py`'s 8 commits),
+`LowerKVTier`, `SpillGuard`, `block_pool.spill_guard`, the three connector hooks (`spill_before_reuse` from
+`05dddcf89`), the tiered connector with its RAM policy and return lane, and the scheduler priority policy.
 
-Two files of the package (`__init__.py`, `keys.py`) are exclusively the foundation's; the other six he
-created and this branch extended — 14 of the 83 commits touch `hybrid_checkpoint/`. Either half can land
-first; commits keep their original authorship.
+Two of the package's eight files are exclusively his; the other six he created and this branch extended —
+14 of the 83 commits touch `hybrid_checkpoint/`. Either half can land first; commits keep their authorship.
 
 ## Tiered host memory
 
