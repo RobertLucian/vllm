@@ -164,6 +164,14 @@ recomputed rather than trusted.
 count follows the model's block layout. The per-block token figure (~1,600 for the 27B hybrid layout) is
 therefore empirical, not derived.
 
+**Three new base-class hooks make this possible**, each with a default that leaves every existing connector
+unchanged: `spill_before_reuse(metadata)` (a no-op; the call that arrives just before `BlockPool` reuses a
+cached block, which is the only moment the KV can be copied out), `spills_at_reuse` (a `False` property;
+tells the scheduler to defer freeing such a block for one step) and `supports_spec_frontier_checkpoints`
+(`False`; declares that a Mamba state block is never read before the step that gathers it). The pool side
+gains the three protocols named above — `CachedBlockEvictionPolicy`, `LowerKVTier`, `SpillGuard` — and a
+guard reference on `BlockPool`.
+
 **Off by default.** With no `kv_transfer_config` the connector is never created and the engine behaves as
 it does without this feature. The chat-resident class and the NVMe tier default off;
 `prefix_cache_eviction` stays `lru`, since this connector mirrors the GPU free-queue order into the host
@@ -257,3 +265,16 @@ The last two rows are what the feature costs: the tier's decisions are made on t
 - **Concurrency is described only by what was measured**: eight concurrent workers saturate a 925-block
   host tier within minutes while the engine stays responsive, with 2,472 host-tier session evictions and
   no crash.
+- **One model family, one box.** Every number is Qwen3.8-27B with a hybrid attention + Mamba layout on a
+  single host. An attention-only model collapses the recovery unit to a single block space; the code path
+  exists but has not been measured, and the frontier machinery costs work that buys nothing there.
+- **Tensor parallel 2 only.** Pipeline parallelism and data parallelism each have their own hazards here
+  (the connector assumes one scheduler per worker group); neither is exercised.
+- **Host memory is warned about, not capped.** A tier larger than the host's available memory logs both
+  numbers and proceeds; the failure mode is the host OOM killer, not a refusal.
+- **The tier is not free when unused.** A configured connector still runs the checkpoint bookkeeping on the
+  scheduler thread (~4.5 ms per step in the measurement above); with no host pressure that is pure cost,
+  which is why it defaults off.
+- **No answer yet for heterogeneous fleets.** A per-rank host tier of different size (PP stages with
+  different layouts) is accepted through `num_cpu_blocks`, but the arithmetic for a fleet where one rank's
+  tier is the bottleneck is not designed.
