@@ -665,6 +665,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PREFILL_COST_CALIBRATION": lambda: bool(
         int(os.getenv("VLLM_PREFILL_COST_CALIBRATION", "1"))
     ),
+    # Debug: log requests that resume well short of their end, with the reason.
+    # Temporary instrumentation, not a behaviour switch.
+    "VLLM_SIMPLE_CPU_DEBUG": lambda: os.getenv("VLLM_SIMPLE_CPU_DEBUG", "0") == "1",
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]

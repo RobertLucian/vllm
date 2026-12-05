@@ -121,6 +121,54 @@ Under speculative decoding a finished request's state may still wait for a gathe
 
 A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spill_guard`): a cached block that its CPU lookups could restore is evicted only once the CPU pool holds it. Under GreedyDual-Size, a unit or an orphan whose blocks the guard holds back is set aside until they are stored. Orphans count too: a page no GPU state needs may still be the prefix of states the CPU pool holds. The connector stores blocks in the order `peek_eviction_order` gives, and a request whose new blocks the guard holds back waits a step.
 
+## Tiered host memory
+
+`TieredCPUOffloadConnector` extends the GPU pool with a **distinct** host block pool instead of the 1:1
+mirror `SimpleCPUOffloadConnector` keeps. A mirrored tier holds whatever the GPU happened to hold, split at
+whatever boundaries the GPU chose, so a session resumed from it recomputes the tail above its last
+surviving block. A distinct tier holds blocks addressed by checkpoint keys, so a resume lands on a
+recovery unit — all-or-nothing across attention pages and Mamba state — and the tail above it is either
+served whole or not served at all.
+
+It uses the existing connector hooks and adds none:
+
+| hook | what the tier does |
+| --- | --- |
+| `get_num_new_matched_tokens` | decides how many tokens a host unit can restore, before allocation exists |
+| `update_state_after_alloc` | registers the frontier, arms the return lane |
+| `build_connector_meta` | publishes only **block-aligned** frontiers; in-block points are served but counted `lane_unpublishable`, since the request overwrites that block |
+| `start_load_kv` | enqueues the copy |
+| `save_kv_layer` / `wait_for_save` | enqueues the store |
+| `spill_before_reuse` | the one place a block is copied out before the GPU overwrites it |
+
+**The return lane.** A host hit is reported to the scheduler as an async external hit rather than restored
+and waited for, so the request is admitted immediately and the copy overlaps the step. The lane is armed
+once per request and released exactly once, on adoption or on abort; a lane whose point pairs fewer block
+spaces than its unit has is refused whole (`lane_outcomes{reason="publish_incomplete"}`), because a
+partial restore would resume on a hole.
+
+**Host eviction** ranks *sessions*, not blocks, with the GreedyDual-Size-Frequency score above. Victims
+are taken in tiers, descending only when the previous tier cannot satisfy the request: keyless blocks
+(nothing restores from them) → orphans (no live session owns them) → copies of blocks the GPU still holds
+(`gpu_keeps`: losing one drops nothing) → sessions by value, tail-first so a session keeps its prefix. A
+copy whose key returns to the GPU is *marked* reclaimable rather than freed, so a session that needs it
+back resumes from host memory, and it is taken at the next pressure before any live session is charged.
+
+**Copy path.** One copy thread per worker owns two low-priority CUDA streams and drains the load queue
+before the store queue, so a restore never waits behind a demotion. Every copy records its own event; a
+copy that raises is reported to the engine through `get_block_ids_with_load_errors` and those blocks are
+recomputed rather than trusted.
+
+**Sizing.** The host pool is sized bytes-proportionally,
+`num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes`, so capacity is stated in bytes and the token
+count follows the model's block layout. The per-block token figure (~1,600 for the 27B hybrid layout) is
+therefore empirical, not derived.
+
+**Off by default.** With no `kv_transfer_config` the connector is never created and the engine behaves as
+it does without this feature. The chat-resident class and the NVMe tier default off;
+`prefix_cache_eviction` stays `lru`, since this connector mirrors the GPU free-queue order into the host
+pool.
+
 ## Speculative decoding
 
 Under speculative decoding a finished request's computed-token count does not say where its exact state is: a verify step writes one state column per draft position, and under asynchronous scheduling one more step of the request may be in flight when it finishes. `speculative.SpeculativeFrontiers` keeps each request's last completed step (its device start, its query length, whether it verified drafts, and the tokens the device sampled and the scheduler kept), which the scheduler records in `update_from_output`. When the request finishes, it resolves where the exact state is:
@@ -170,3 +218,42 @@ The tests in `tests/v1/core/hybrid_checkpoint/` run on CPU. All but the graph te
 - `test_speculative_frontiers.py`: frontier checkpoints under speculative decoding with an n-gram drafter, under synchronous and asynchronous scheduling, with stops inside accepted drafts, pool pressure, aborts, a prefix-cache reset with a gather pending, and refused configurations. A device stand-in (`spec_device.py`) checks every state read and every cached state against its token position, and must catch injected faults.
 
 Elsewhere, `tests/v1/worker/test_gpu_stop_truncation.py` checks the truncated acceptance against the scheduler's `check_stop` (GPU), `tests/v1/core/test_prefix_caching.py` checks the block pool's key-removal listener and eviction-policy hooks, and `tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py` checks that a chunk running past a partially hit block does not cache that block.
+
+## Measurements
+
+Each row is a 20–45 minute window on one box, which resolves 2.8×–13× differences and not 3 % ones.
+`p5` compares stock vLLM against this change on a 45-minute agentic trace; `q6` compares mapping policies
+at a fixed pool.
+
+| measurement | upstream | this change |
+| --- | --- | --- |
+| recomputed tokens per turn (agentic) | 2,269 – 6,565 | **0** |
+| recomputed, % of computed tokens | 37.9 % | **0.0 %** |
+| chat TTFT p50 / p90 | 17.1 / 77.8 s | **6.1 / 11.0 s** |
+| agent TTFT p50 / p90 | 66.1 / 903 s | **23.8 / 440 s** |
+| queue wait p50 / p90 | 56.0 / 712 s | **4.9 / 234 s** |
+| turns/min | 3.0 | **4.3** |
+| same 925-block pool, mirror vs distinct mapping | 1,956 recomputed / 70 turns | **1 / 84** |
+| scheduler-side cost per step | — | **4.5 ms (0.2 %)** |
+| scheduler-side cost, CPU harness | — | **0.38 ms p50** |
+
+The last two rows are what the feature costs: the tier's decisions are made on the scheduler thread, and
+4.5 ms is 0.2 % of a step. The copies themselves are asynchronous and show up as TTFT, not as step time.
+
+## Limitations
+
+- **The per-block token figure is empirical.** Capacity is computed in bytes (see *Sizing*); the ~1,600
+  tokens/block this document quotes for the 27B hybrid layout follows from the model's block layout, not
+  from a constant in the code.
+- **The baseline windows are single runs (n = 1)** and predate this document's final commit; they are the
+  same image family but not bit-identical. They support the 2.8×–13× claims, not a 3 % one.
+- **The reclaimable-copy path is implemented and unit-tested but has not been observed in production** —
+  it requires a copy whose key returns to the GPU while the host pool is under pressure, which the
+  workloads measured here did not produce.
+- **The NVMe tier is implemented but not exercised in production.** It sits behind the same interface and
+  defaults off.
+- **The GPU harness needs real CUDA** and is therefore proposed separately; the CPU-pod suites cover the
+  policy, the bookkeeping and the copy thread's ordering, but not the DMA itself.
+- **Concurrency is described only by what was measured**: eight concurrent workers saturate a 925-block
+  host tier within minutes while the engine stays responsive, with 2,472 host-tier session evictions and
+  no crash.

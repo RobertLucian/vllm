@@ -574,6 +574,46 @@ end at an attention-chunk boundary for every chunked-local cache group. Otherwis
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
 
+## Tiered host memory: `TieredCPUOffloadConnector`
+
+Unlike `SimpleCPUOffloadConnector`, which keeps a 1:1 mirror of GPU blocks in host memory, the tiered
+connector holds **distinct** blocks addressed by checkpoint keys, so a resumed session lands on a recovery
+unit instead of at whatever boundary the GPU happened to leave. See
+[Hybrid State Checkpoints](../design/hybrid_state_checkpoints.md) for the invariant and the ranking.
+
+It is selected the same way as any other connector (`--kv-transfer-config`), requires
+`--prefix-cache-eviction lru`, and has no effect when no connector is configured.
+
+| setting | where | meaning |
+| --- | --- | --- |
+| `cpu_bytes_to_use` / `kv_offloading_size` | `--kv-transfer-config` | host tier size, in bytes. Sized bytes-proportionally against the GPU pool; the per-block token count follows the model's layout |
+| `num_cpu_blocks` | `--kv-transfer-config` | explicit host block count, overriding byte sizing (useful when ranks have different layouts) |
+| `kv_offload_backend` | `--kv-transfer-config` | `cpu` (pinned host memory, default) or `disk` (NVMe). Not combinable with `lazy_offload` |
+| `lazy_offload` | `--kv-transfer-config` | store a block before it leaves instead of when it is reused. Defaults on for the tiered connector |
+| `chat_pool_fraction` | `--kv-transfer-config` | share of the host tier the chat-resident class may hold. `0` disables the class; with `chat_resident_s > 0` and `0` here, residency is turned off rather than left on in name only |
+| `chat_resident_s` | `--kv-transfer-config` | how long a chat's blocks stay resident after its last turn (`0`: no residency) |
+| `ram_eviction` | `--kv-transfer-config` | host-tier ranking: `gdsf` (session value, default) or `lru` |
+
+`VLLM_PREFILL_COST_CALIBRATION` (default `1`) controls the startup measurement of the prefill-cost
+polynomial the ranking uses. When no coefficients are passed on the command line, the connector measures
+the curve itself, prints the fit (`R²`, worst-case error) and carries it to the scheduler. Set it to `0`
+to accept the shipped default coefficients knowingly — they are measurably wrong at depth. A failed
+calibration refuses to start rather than ranking with wrong prices.
+
+## Scheduler priority for chat beside agents
+
+`--scheduler-policy priority` orders the waiting queues by `Request.priority` (lower is more urgent).
+Three settings shape it; all default to `0`, which turns each off:
+
+| setting | meaning |
+| --- | --- |
+| `--reserved-priority-slots` | running slots only requests of priority ≤ 0 may take, so an urgent request always has room to be admitted |
+| `--low-priority-prefill-tokens-per-step` | cap on the prefill of requests of priority > 0 while an urgent one is waiting or prefilling |
+| `--priority-long-prefill-token-threshold` | `long_prefill_token_threshold` for urgent requests only |
+
+Requests of equal priority are still ordered by arrival, and a request holding KV blocks is drained ahead
+of the priority queues regardless of priority, so that a failed allocation cannot stall the scan.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).

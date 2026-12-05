@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 import itertools
-import os
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -91,7 +91,7 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 # Debugging: log long prompts that resume well short of their end.
-_DEBUG_RESIDENCY = os.environ.get("VLLM_SIMPLE_CPU_DEBUG") == "1"
+_DEBUG_RESIDENCY = envs.VLLM_SIMPLE_CPU_DEBUG
 
 # How many waiting requests one pass may be stepped over for the loop's own stop
 # rules (`deferred_step`, `aligned_chunk_zero`, a held allocation) instead of
