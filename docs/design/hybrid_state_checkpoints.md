@@ -123,10 +123,10 @@ A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spil
 
 ## Provenance
 
-This document describes two halves with different authors. The checkpoint foundation — the
-`hybrid_checkpoint` package, the GreedyDual-Size base scorer, the `CachedBlockEvictionPolicy` protocol and
-the Mamba spec-decode state machinery — is Chen Cheng's (`ischencheng`), currently on his
-`feat/hybrid-state-*` branches and not yet upstream. Review of that half belongs on his PR.
+This document describes two halves with different authors. The checkpoint foundation is Chen Cheng's
+(`ischencheng`) and is already open upstream as **#66881** (exact-end Mamba checkpoints and GreedyDual-Size
+eviction) and **#67045** (exact Mamba states under speculative decoding) — review of that half belongs there.
+A third, **#67160** (KV cache events for recovery units and frontier keys), is not part of this work.
 
 This branch adds the frequency term and half-life decay that make the scorer GDS-*F*, lower-tier awareness,
 the per-group prefill polynomial with its fit and startup calibration, `LowerKVTier`, `SpillGuard`, the three
