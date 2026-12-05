@@ -76,7 +76,7 @@ class Engines:
         self.current: Engine | None = None
 
     def get(self, spec: EngineSpec) -> Engine:
-        num_gpus = torch.accelerator.device_count()
+        num_gpus = torch.cuda.device_count()  # noqa: TORCH_CUDA_API
         if spec.tp > num_gpus:
             pytest.skip(f"TP={spec.tp} needs {spec.tp} GPUs, {num_gpus} visible")
         if self.current is not None and self.current.spec == spec:

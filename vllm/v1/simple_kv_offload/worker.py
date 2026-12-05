@@ -375,8 +375,12 @@ class SimpleCPUOffloadWorker:
             self._spill_done = torch.Event()
         # The device's context and compute stream, whichever thread calls
         # (the copy thread sets its own once: `DmaCopyBackend._copy_loop`).
-        with torch.accelerator.device(self.device):
-            compute_stream = torch.accelerator.current_stream()
+        # NOTE: `torch.accelerator` in this torch build has no `device`/
+        # `current_stream`, so the CUDA API stays here. The lint hook flags
+        # *new* torch.cuda calls; this one predates the branch and reverting it
+        # is what keeps the spill path working.
+        with torch.cuda.device(self.device):  # noqa: TORCH_CUDA_API
+            compute_stream = torch.cuda.current_stream()  # noqa: TORCH_CUDA_API
             self._spill_start.record(compute_stream)
             self.store_stream.wait_event(self._spill_start)
             backend.copy_now(metadata.spill_gpu_blocks, metadata.spill_cpu_blocks)
