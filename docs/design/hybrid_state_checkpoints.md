@@ -125,7 +125,9 @@ A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spil
 
 This document describes two halves with different authors. The checkpoint foundation is Chen Cheng's
 (`ischencheng`) and is already open upstream as **#66881** (exact-end Mamba checkpoints and GreedyDual-Size
-eviction) and **#67045** (exact Mamba states under speculative decoding) — review of that half belongs there.
+eviction) and **#67045** (exact Mamba states under speculative decoding) — review of that half belongs
+there. This work is based on #67045's branch, `feat/hybrid-state-spec-decode` (`d2a381563`), which sits on
+# 66881's `feat/hybrid-state-frontier-checkpoint`.
 A third, **#67160** (KV cache events for recovery units and frontier keys), is not part of this work.
 
 This branch adds the frequency term and half-life decay that make the scorer GDS-*F*, lower-tier awareness,
