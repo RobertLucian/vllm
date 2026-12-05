@@ -123,24 +123,15 @@ A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spil
 
 ## Provenance
 
-Verified against commits. The boundary is not where the file layout suggests.
+This document describes two halves with different authors. The checkpoint foundation — the
+`hybrid_checkpoint` package, the GreedyDual-Size base scorer, the `CachedBlockEvictionPolicy` protocol and
+the Mamba spec-decode state machinery — is Chen Cheng's (`ischencheng`), currently on his
+`feat/hybrid-state-*` branches and not yet upstream. Review of that half belongs on his PR.
 
-**Foundation — Chen Cheng (`ischencheng/vllm`), 4 commits, 51 files, +5 710 / −19.** The
-`hybrid_checkpoint` package skeleton (`units.py`, `keys.py`, `frontier.py`, `manager.py`, `speculative.py`),
-GreedyDual-Size scoring (`L + gain / size`), the `CachedBlockEvictionPolicy` protocol on `BlockPool`, the
-Mamba spec-decode state machinery (`model_states/mamba_hybrid.py`, `spec_decode/*`, `mamba_utils.py`) and
-six test files. Commits: `05e6e18f0` (34 files), `d5db77b5c` (7), `c19296d49` (1), `d2a381563` (25). It
-lives on his branches `feat/hybrid-state-frontier-checkpoint` and `feat/hybrid-state-spec-decode`; a third,
-`feat/hybrid-state-kv-events`, is not part of this work.
-
-**This branch — 83 commits.** Everything that makes the above do what this document describes: the
-frequency term and its half-life decay (`fb359b264`, the *F* in GDS-F), lower-tier awareness (`f9de71bda`),
-the per-group prefill polynomial with its fit and startup calibration (7 of `cost.py`'s 8 commits),
-`LowerKVTier`, `SpillGuard`, `block_pool.spill_guard`, the three connector hooks (`spill_before_reuse` from
-`05dddcf89`), the tiered connector with its RAM policy and return lane, and the scheduler priority policy.
-
-Two of the package's eight files are exclusively his; the other six he created and this branch extended —
-14 of the 83 commits touch `hybrid_checkpoint/`. Either half can land first; commits keep their authorship.
+This branch adds the frequency term and half-life decay that make the scorer GDS-*F*, lower-tier awareness,
+the per-group prefill polynomial with its fit and startup calibration, `LowerKVTier`, `SpillGuard`, the three
+connector hooks, the tiered connector with its host policy and return lane, and the scheduler priority
+policy.
 
 ## Tiered host memory
 
