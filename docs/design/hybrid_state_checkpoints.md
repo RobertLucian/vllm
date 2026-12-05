@@ -121,6 +121,15 @@ Under speculative decoding a finished request's state may still wait for a gathe
 
 A lazy SimpleCPU connector sets a spill guard on the block pool (`BlockPool.spill_guard`): a cached block that its CPU lookups could restore is evicted only once the CPU pool holds it. Under GreedyDual-Size, a unit or an orphan whose blocks the guard holds back is set aside until they are stored. Orphans count too: a page no GPU state needs may still be the prefix of states the CPU pool holds. The connector stores blocks in the order `peek_eviction_order` gives, and a request whose new blocks the guard holds back waits a step.
 
+## Provenance
+
+The checkpoint machinery this document describes has two authors. The recovery units, the frontier index,
+the GreedyDual-Size scorer, the prefill cost model and the `CachedBlockEvictionPolicy` protocol come from an
+unmerged branch by Chen Cheng (`ischencheng/vllm`, 4 commits, 51 files). The host tier, the `LowerKVTier`
+and `SpillGuard` protocols, the three connector hooks, the asynchronous return lane and the scheduler
+priority policy are the work of this branch's 83 commits. The split matters for review: the two halves can
+land in either order, and either way the commits keep their original authorship.
+
 ## Tiered host memory
 
 `TieredCPUOffloadConnector` extends the GPU pool with a **distinct** host block pool instead of the 1:1
