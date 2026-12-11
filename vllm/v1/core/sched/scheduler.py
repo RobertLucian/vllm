@@ -232,6 +232,18 @@ class Scheduler(SchedulerInterface):
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
             ) from e
+        # Priority policy: the running slots kept for waiting requests of
+        # priority 0 or less, and the prefill a step gives the other requests
+        # while such a request waits or prefills. 0 (the default) disables both.
+        by_priority = self.policy == SchedulingPolicy.PRIORITY
+        self.reserved_priority_slots = (
+            self.scheduler_config.reserved_priority_slots if by_priority else 0
+        )
+        self.low_priority_prefill_tokens = (
+            self.scheduler_config.low_priority_prefill_tokens_per_step
+            if by_priority
+            else 0
+        )
         # Priority queues for requests.
         self.waiting = create_request_queue(self.policy)
         # Waiting requests that hold KV blocks are always drained before
@@ -836,6 +848,13 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # While a request of priority 0 or less waits or prefills, the step
+        # gives the other requests this many prefill tokens together (their
+        # decodes are not capped). Drawn down below as they prefill.
+        low_prefill_left: int | None = None
+        if self.low_priority_prefill_tokens and self._urgent_demand():
+            low_prefill_left = self.low_priority_prefill_tokens
+
         # Local prefill cadence: hold prefill until the interval since the last
         # prefill-carrying step has elapsed, so decode runs in longer
         # uninterrupted stretches. Mirrors the DP gate above, including its
@@ -990,6 +1009,17 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            # A prefill chunk of a request above priority 0 draws on the cap.
+            cap = low_prefill_left
+            if cap is not None and request.priority > 0 and request.is_prefill_chunk:
+                if cap <= 0:
+                    # The requests ahead of it took the cap this step.
+                    req_index += 1
+                    continue
+                num_new_tokens = min(num_new_tokens, cap)
+                capped = True
+            else:
+                capped = False
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1145,6 +1175,9 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            if capped:
+                assert low_prefill_left is not None
+                low_prefill_left -= num_new_tokens
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1253,6 +1286,18 @@ class Scheduler(SchedulerInterface):
                     and request not in self._inflight_prefills
                     and request not in self._parked_reservations
                 ):
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    not loads_only
+                    and self.reserved_priority_slots
+                    and request.priority > 0
+                    and num_running
+                    >= self.max_num_active_reqs - self.reserved_priority_slots
+                ):
+                    # The slots left are kept for waiting requests of priority
+                    # 0 or less, admitted without waiting for a preemption.
                     skip_request(request_queue)
                     continue
 
@@ -1581,6 +1626,17 @@ class Scheduler(SchedulerInterface):
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
+                    cap = low_prefill_left
+                    if (
+                        cap is not None
+                        and request.priority > 0
+                        and num_computed_tokens < request.num_tokens - 1
+                    ):
+                        if cap <= 0:
+                            # The requests ahead of it took the cap this step.
+                            skip_request(request_queue)
+                            continue
+                        num_new_tokens = min(num_new_tokens, cap)
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -1824,6 +1880,12 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                if (
+                    low_prefill_left is not None
+                    and request.priority > 0
+                    and num_computed_tokens < request.num_tokens - 1
+                ):
+                    low_prefill_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -3237,6 +3299,13 @@ class Scheduler(SchedulerInterface):
             sched_spec_tokens[req_id] = spec_token_ids
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
+
+    def _urgent_demand(self) -> bool:
+        """A request of priority 0 or less waits or prefills (the waiting
+        queue keeps the most urgent at its head)."""
+        if any(r.priority <= 0 and r.is_prefill_chunk for r in self.running):
+            return True
+        return bool(self.waiting) and self.waiting.peek_request().priority <= 0
 
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""

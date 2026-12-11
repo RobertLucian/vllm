@@ -277,6 +277,17 @@ class SchedulerConfig:
     avoid gaps in GPU utilization, leading to better latency and throughput.
     """
 
+    reserved_priority_slots: int = Field(default=0, ge=0)
+    """Under the "priority" policy, running slots (of `max_num_active_seqs`,
+    or `max_num_seqs`) only requests of priority 0 or less may take: other
+    requests are admitted while more than this many slots are free. 0 (the
+    default) reserves none."""
+
+    low_priority_prefill_tokens_per_step: int = Field(default=0, ge=0)
+    """Under the "priority" policy, while a request of priority 0 or less
+    waits or prefills: the prefill tokens a step gives all other requests
+    together. Their decodes are not capped. 0 (the default) caps nothing."""
+
     stream_interval: int = Field(default=1, ge=1)
     """The interval (or buffer size) for streaming in terms of token length.
     A smaller value (1) makes streaming smoother by sending each token immediately,
@@ -358,6 +369,8 @@ class SchedulerConfig:
             "watermark",
             "prefill_schedule_interval",
             "async_scheduling",
+            "reserved_priority_slots",
+            "low_priority_prefill_tokens_per_step",
             "stream_interval",
         }
         return get_compile_factors(self, ignored_factors)
@@ -418,6 +431,13 @@ class SchedulerConfig:
             raise ValueError(
                 f"max_num_active_seqs ({self.max_num_active_seqs}) cannot be "
                 f"greater than max_num_seqs ({self.max_num_seqs})."
+            )
+
+        num_slots = self.max_num_active_seqs or self.max_num_seqs
+        if self.reserved_priority_slots >= num_slots:
+            raise ValueError(
+                f"reserved_priority_slots ({self.reserved_priority_slots}) must "
+                f"leave other requests a running slot (of {num_slots})."
             )
 
         if self.policy != "priority" and (

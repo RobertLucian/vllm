@@ -729,6 +729,10 @@ class EngineArgs:
     priority_prefill_budget_cap_tokens: int = (
         SchedulerConfig.priority_prefill_budget_cap_tokens
     )
+    reserved_priority_slots: int = SchedulerConfig.reserved_priority_slots
+    low_priority_prefill_tokens_per_step: int = (
+        SchedulerConfig.low_priority_prefill_tokens_per_step
+    )
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1842,6 +1846,14 @@ class EngineArgs:
             **scheduler_kwargs["priority_prefill_budget_cap_tokens"],
         )
         scheduler_group.add_argument(
+            "--reserved-priority-slots",
+            **scheduler_kwargs["reserved_priority_slots"],
+        )
+        scheduler_group.add_argument(
+            "--low-priority-prefill-tokens-per-step",
+            **scheduler_kwargs["low_priority_prefill_tokens_per_step"],
+        )
+        scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
         )
@@ -2733,6 +2745,10 @@ class EngineArgs:
             max_priority_preemptions_per_step=self.max_priority_preemptions_per_step,
             priority_prefill_budget_cap=self.priority_prefill_budget_cap,
             priority_prefill_budget_cap_tokens=self.priority_prefill_budget_cap_tokens,
+            reserved_priority_slots=self.reserved_priority_slots,
+            low_priority_prefill_tokens_per_step=(
+                self.low_priority_prefill_tokens_per_step
+            ),
             prefill_schedule_interval=self.prefill_schedule_interval,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
