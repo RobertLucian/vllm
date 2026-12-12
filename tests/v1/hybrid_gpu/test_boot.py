@@ -22,6 +22,9 @@ SPECS = [
     EngineSpec(family=family, connector="tiered", tp=tp)
     for family in ("gdn", "dense", "swa")
     for tp in (2, 4, 8)
+] + [
+    EngineSpec(family=family, connector="tiered", tp=2)
+    for family in ("qwen4", "qwen4_mtp")
 ]
 
 

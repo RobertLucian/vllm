@@ -853,9 +853,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self.frequency_half_life_s = frequency_half_life_s
         groups = self.cpu_kv_cache_config.kv_cache_groups
         self.mamba_gids = [
-            g
-            for g in self.prefix_cacheable_group_ids
-            if is_mamba_group(groups[g])
+            g for g in self.prefix_cacheable_group_ids if is_mamba_group(groups[g])
         ]
         self._mamba_gid_set = set(self.mamba_gids)
         # A restore is sized by the prefill of the whole span it saves: the

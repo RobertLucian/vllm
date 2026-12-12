@@ -959,7 +959,9 @@ class QSARawKeyCache(_QSAIndexerCache):
             dtype=self.dtype,
         )
         # The prefill path reads the open group's keys from the ring.
-        return CircularBufferManager.layer_config(spec, resume_catchup="prefill")
+        return CircularBufferManager.layer_config(
+            spec, resume_catchup="prefill", compression_ratio=self.compress_ratio
+        )
 
 
 class QSACompressedKeyCache(_QSAIndexerCache):

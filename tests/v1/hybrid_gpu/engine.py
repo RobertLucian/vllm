@@ -173,12 +173,12 @@ class EngineSpec:
             kwargs.update(
                 # Restored states must equal recomputed ones bit for bit.
                 mamba_ssm_cache_dtype="float32",
-                mamba_frontier_checkpoint=self.frontier,
+                mamba_frontier_checkpoint=self.frontier and model.frontier,
             )
         if model.mtp:
             kwargs["speculative_config"] = {
                 "method": "mtp",
-                "num_speculative_tokens": 2,
+                "num_speculative_tokens": model.draft_tokens,
                 "truncate_acceptance_at_stop": True,
             }
         if self.chat_slots or self.priority_policy:

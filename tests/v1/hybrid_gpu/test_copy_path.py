@@ -25,10 +25,12 @@ from .engine import EngineSpec
 from .probes import Probe
 from .workloads import Session, fillers, greedy, run
 
+_FAMILIES = ("gdn", "gdn_fat", "gdn_mtp", "dense", "swa", "qwen4", "qwen4_mtp")
+
 SPECS = (
     [
         EngineSpec(family=family, connector=connector)
-        for family in ("gdn", "gdn_fat", "gdn_mtp", "dense", "swa")
+        for family in _FAMILIES
         for connector in ("eager", "tiered")
     ]
     + [
@@ -39,7 +41,11 @@ SPECS = (
     + [
         # Copied in the step that reuses the block (test_inline_bytes.py).
         EngineSpec(family=family, connector="tiered", spill="inline")
-        for family in ("gdn", "gdn_fat", "gdn_mtp", "dense", "swa")
+        for family in _FAMILIES
+    ]
+    + [
+        EngineSpec(family=family, connector="tiered", spill="inline", tp=2)
+        for family in ("qwen4", "qwen4_mtp")
     ]
 )
 

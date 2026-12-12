@@ -37,8 +37,11 @@ class ModelFamily:
     # Recurrent-state (GDN) layers: Mamba-style cache groups, exact-end
     # states, frontier checkpoints.
     hybrid: bool = False
-    # An MTP drafter rides along (speculative decoding, k=2).
+    # An MTP drafter rides along (speculative decoding, `draft_tokens` a step).
     mtp: bool = False
+    draft_tokens: int = 2
+    # Exact-end states (`mamba_frontier_checkpoint`) are available.
+    frontier: bool = True
     weights: Literal["random", "dummy"] = "random"
 
     @property
@@ -166,6 +169,64 @@ SWA = ModelFamily(
     ),
 )
 
+# Qwen4's layout: GDN layers, a PLE short-conv state replicated across ranks,
+# and sparse attention with its indexer (compressed keys and the open
+# group's ring). Head counts as in upstream's own tiny Qwen4 tests; shards
+# two ways. No exact-end states: a restored ring would be read by prefill.
+_QWEN4_BASE: dict[str, Any] = dict(
+    vocab_size=2048,
+    hidden_size=256,
+    num_hidden_layers=8,
+    full_attention_interval=4,
+    num_attention_heads=24,
+    num_key_value_heads=2,
+    head_dim=64,
+    num_experts=4,
+    num_experts_per_tok=2,
+    moe_intermediate_size=64,
+    shared_expert_intermediate_size=64,
+    indexer_n_heads=8,
+    indexer_kv_heads=1,
+    indexer_head_dim=128,
+    indexer_compress_ratio=4,
+    indexer_budget=2048,
+    linear_num_key_heads=2,
+    linear_num_value_heads=4,
+    output_gate_type="sigmoid",
+    hc_lowrank=28,
+    ple_layer_ids=[2],
+    ngram_vocab_size_base=4096,
+    make_ngram_vocab_size_divisible_by=128,
+    split_ngram_parts=8,
+    bos_token_id=2047,
+    eos_token_id=2047,
+    max_position_embeddings=65536,
+    initializer_range=0.08,
+    tie_word_embeddings=False,
+)
+
+QWEN4 = ModelFamily(
+    "qwen4",
+    "qwen4_exp_text",
+    "Qwen4ExpForCausalLM",
+    _QWEN4_BASE,
+    hybrid=True,
+    frontier=False,
+)
+
+# Production's speculative decoding: Qwen4's MTP module, one draft a step.
+QWEN4_MTP = ModelFamily(
+    "qwen4_mtp",
+    "qwen4_exp_text",
+    "Qwen4ExpForCausalLM",
+    _QWEN4_BASE | dict(mtp_num_hidden_layers=1),
+    hybrid=True,
+    mtp=True,
+    draft_tokens=1,
+    frontier=False,
+    weights="dummy",
+)
+
 FAMILIES: dict[str, ModelFamily] = {
-    f.name: f for f in (GDN, GDN_FAT, GDN_MTP, DENSE, SWA)
+    f.name: f for f in (GDN, GDN_FAT, GDN_MTP, DENSE, SWA, QWEN4, QWEN4_MTP)
 }

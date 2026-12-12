@@ -2451,6 +2451,7 @@ class SimpleCPUOffloadScheduler:
         (`chat_resident_s`). Without that policy every request has priority 0
         and nothing is a chat: there is no class to tell apart."""
         return self._priority_policy and request.priority <= 0
+
     def _requeue_cpu_prefix(
         self, request: "Request", max_length: int | None = None
     ) -> None:

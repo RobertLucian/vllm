@@ -153,9 +153,7 @@ class GreedyDualSizeEviction:
         self.block_size = coordinator.scheduler_block_size
         self.hashes_per_block = self.block_size // self.pool.hash_block_size
         groups = coordinator.kv_cache_config.kv_cache_groups
-        self.mamba = tuple(
-            i for i, g in enumerate(groups) if is_mamba_group(g)
-        )
+        self.mamba = tuple(i for i, g in enumerate(groups) if is_mamba_group(g))
         self.every = tuple(range(len(groups)))
         self.page_groups = tuple(i for i in self.every if i not in self.mamba)
         self.clock = 0.0
