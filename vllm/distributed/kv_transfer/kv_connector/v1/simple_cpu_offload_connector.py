@@ -296,9 +296,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
                 kv_cache_config, vllm_config
             )
-            aligned_num_cpu_blocks = (
-                vllm_config.cache_config.simple_cpu_offload_num_blocks
-            )
             self.scheduler_manager = self.scheduler_manager_cls(
                 vllm_config,
                 kv_cache_config,
@@ -309,7 +306,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
-                aligned_num_cpu_blocks=aligned_num_cpu_blocks,
                 spill=spill,
                 **self._scheduler_manager_kwargs(extra_config),
             )
@@ -355,12 +351,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is None:
             return set()
         return self.worker_handler.get_block_ids_with_load_errors()
-
-    def get_aligned_num_cpu_blocks(self) -> int | None:
-        if self.worker_handler is None:
-            return None
-        num_cpu_blocks = self.worker_handler.num_cpu_blocks
-        return num_cpu_blocks if num_cpu_blocks > 0 else None
 
     def bind_connector_metadata(
         self,

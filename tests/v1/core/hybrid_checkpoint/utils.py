@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A hybrid scheduler (an attention group, align-mode Mamba groups and an
+"""A hybrid scheduler (an attention group, prefix-caching Mamba groups and an
 indexer ring) and a step driver for CPU tests of hybrid state checkpoints."""
 
 from typing import Any, Literal
@@ -8,6 +8,7 @@ from typing import Any, Literal
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.utils import MockKVConnector
 from vllm.config import (
     CacheConfig,
@@ -27,12 +28,14 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
 )
@@ -181,26 +184,32 @@ def make_hybrid_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             **cache_kwargs,
         ),
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     groups = [
-        KVCacheGroupSpec(
+        new_kv_cache_group(
             ["attn"],
-            FullAttentionSpec(
-                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                )
             ),
         ),
         *(
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 [f"mamba{i}"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((1, 1),),
-                    dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=block_size,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
                     num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
                     prefill_checkpoint_alignment=checkpoint_alignment,
                     num_speculative_blocks=num_speculative_blocks,
@@ -211,15 +220,17 @@ def make_hybrid_scheduler(
     ]
     if ring:
         groups.append(
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["ring"],
-                CircularBufferSpec(
-                    block_size=ring,
-                    num_kv_heads=2,
-                    head_size=1,
-                    head_size_v=0,
-                    dtype=torch.bfloat16,
-                    dcp_sharded=False,
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=ring,
+                        num_kv_heads=2,
+                        head_size=1,
+                        head_size_v=0,
+                        dtype=torch.bfloat16,
+                        dcp_sharded=False,
+                    ),
                     resume_catchup=resume_catchup,
                     compression_ratio=ring_compression_ratio,
                 ),
@@ -229,20 +240,22 @@ def make_hybrid_scheduler(
     if kv_transfer_config is not None:
         # One backing allocation that every group overlays, as on the GPU: a
         # connector sizes its own pool from it.
-        page = max(group.kv_cache_spec.page_size_bytes for group in groups)
+        page = max(uniform_spec(group).page_size_bytes for group in groups)
         tensors = [
             KVCacheTensor(
                 size=page * num_blocks,
-                layers=list(group.layer_names),
+                layers=list(group.kv_cache_specs),
                 layer_stride=page * num_blocks,
                 block_stride=page,
             )
             for group in groups
         ]
     kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=groups
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
-    register_all_kvcache_specs(vllm_config)
     # The checkpoint features need Model Runner V2, which CPU builds select
     # only when asked to.
     scheduler_cls = AsyncScheduler if async_scheduling else Scheduler
@@ -254,7 +267,7 @@ def make_hybrid_scheduler(
             structured_output_manager=StructuredOutputManager(vllm_config),
             block_size=block_size,
             hash_block_size=hash_block_size or block_size,
-            log_stats=True,
+            collect_stats=True,
         )
 
 

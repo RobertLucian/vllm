@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
@@ -2109,6 +2109,15 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Set by HybridCheckpointManager: called with each state this group
+        # caches, its token count and the request that cached it.
+        self.state_cached_listener: (
+            Callable[[BlockHash, int, Request | None], None] | None
+        ) = None
+        # Owned by HybridCheckpointManager: request -> scratch block holding
+        # the running state copied at a block boundary the output crossed,
+        # and the request's computed tokens then.
+        self.decode_boundary_scratch: dict[str, tuple[KVCacheBlock, int]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2672,6 +2681,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 is not None
             ):
                 self._record_cached_boundary(request.request_id, block)
+                self._notify_state_cached(request, block)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
@@ -2748,7 +2758,11 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        scratch = self.decode_boundary_scratch.pop(request_id, None)
+        if scratch is not None:
+            blocks.append(scratch[0])
+        return blocks
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2756,6 +2770,14 @@ class MambaManager(SingleTypeKVCacheManager):
         num_computed_tokens - 1.
         """
         return num_computed_tokens - 1
+
+    def _notify_state_cached(self, request: Request, block: KVCacheBlock) -> None:
+        if self.state_cached_listener is not None and block.block_hash is not None:
+            self.state_cached_listener(
+                get_block_hash(block.block_hash),
+                block.block_hash_num_tokens or 0,
+                request,
+            )
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
@@ -2793,6 +2815,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+                    self._notify_state_cached(request, block)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2840,6 +2863,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+                self._notify_state_cached(request, blocks[idx])
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
@@ -2966,6 +2990,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if partial_hash is not None:
             self._record_tip(request.request_id, source_block)
+            self._notify_state_cached(request, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx

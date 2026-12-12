@@ -837,8 +837,7 @@ class KVCacheManager:
         resuming at a cache hit of `hit_tokens` whose blocks a KV connector
         holds (none of them evictable), with a chunk of `num_new_tokens`: its
         per-step count, without the watermark or the full-sequence check.
-        Changes nothing: the hit is null placeholders, and Mamba's count
-        records no checkpoint for it (`dry_run`)."""
+        Changes nothing: the hit is null placeholders."""
         null_block = self.block_pool.null_block
         hit = tuple(
             [null_block] * cdiv(hit_tokens, manager.block_size)
@@ -856,7 +855,7 @@ class KVCacheManager:
             num_local_computed_tokens=hit_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-            dry_run=True,
+            num_prompt_tokens=request.num_prompt_tokens,
         )
 
     def free(self, request: Request) -> None:

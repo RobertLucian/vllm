@@ -247,7 +247,6 @@ class HybridCheckpointManager:
         self.pool.eviction_policy = self.eviction
         for manager in self.mamba_managers:
             manager.state_cached_listener = self.state_cached
-            manager.track_unwritten_blocks = True
 
     # Units.
     def complete(self, key: BlockHash) -> bool:

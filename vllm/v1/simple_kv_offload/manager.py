@@ -253,7 +253,6 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
-        aligned_num_cpu_blocks: int | None = None,
         spill: str = "walk",
         max_outstanding_store_bytes: int = 0,
     ):
