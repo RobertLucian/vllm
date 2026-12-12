@@ -1115,7 +1115,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
-    @torch.inference_mode()
     def measure_prefill_ms(self, num_tokens: int, context_len: int) -> float:
         """Milliseconds to prefill `num_tokens` new tokens at `context_len` of history.
 
@@ -1154,6 +1153,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             best = min(best, elapsed)
         return float(best)
 
+    @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(

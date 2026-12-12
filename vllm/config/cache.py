@@ -335,12 +335,12 @@ class CacheConfig:
     a later request extending that prefix resumes there instead of at the last
     block boundary of its prompt. A resumed state's partial attention page and
     recurrent state are copied, and the frontier checkpoint is dropped whole
-    when any of its blocks is evicted. Requires prefix caching with Mamba
-    "align" mode, Model Runner V2 and `prefix_cache_retention_interval` 0; a
+    when any of its blocks is evicted. Requires prefix caching, Model Runner
+    V2 and `prefix_cache_retention_interval` 0; a
     `prefix_match_unit` may be smaller than the block size. A KV connector
     needs `kv_role` "kv_both" and `kv_load_failure_policy` "recompute".
     Speculative decoding needs `speculative_config.truncate_acceptance_at_stop`,
-    no EAGLE block drop, pipeline parallel size 1 and no KV connector other
+    pipeline parallel size 1 and no KV connector other
     than one that supports it (SimpleCPU offloading). Not supported with
     ReplaySSM, KV cache events or context parallelism."""
     prefix_cache_eviction: PrefixCacheEviction = "lru"

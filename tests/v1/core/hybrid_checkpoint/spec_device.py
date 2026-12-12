@@ -32,9 +32,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from vllm.model_executor.layers.mamba.checkpoint import (
-    compute_mamba_prefill_checkpoints,
-)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.hybrid_checkpoint.speculative import MAX_MIRRORED_STOP_TOKEN_IDS
@@ -273,6 +270,13 @@ class Device:
                 state.computed = start + accepted
             else:
                 self._prefill(state, start, num_tokens, first)
+                for g in self.mamba_groups:
+                    checkpoints = (output.mamba_prefill_checkpoints or {}).get(g, {})
+                    if request_id in checkpoints:
+                        offset, block_id = checkpoints[request_id]
+                        self.blocks[block_id] = _Block(
+                            start + offset, start + offset, 0
+                        )
         # 7. Connector stores, after the forward.
         if transfers is not None:
             for gpu, cpu in zip(transfers.store_gpu_blocks, transfers.store_cpu_blocks):
@@ -313,21 +317,6 @@ class Device:
         end = start + num_tokens
         for g in self.mamba_groups:
             self.blocks[state.table[g][first]] = _Block(end, end, 0)
-        offsets, columns = compute_mamba_prefill_checkpoints(
-            [end],
-            [num_tokens],
-            hash_block_size=self.hash_block_size,
-            mamba_block_size=self.block_size,
-            checkpoint_alignment=16,
-            drop_eagle_block=False,
-            cache_hit_alignment_tokens=self.hash_block_size,
-        )
-        if offsets[0] > 0 and columns[0] >= 0:
-            position = start + offsets[0]
-            for g in self.mamba_groups:
-                table = state.table[g]
-                if columns[0] < len(table):
-                    self.blocks[table[columns[0]]] = _Block(position, position, 0)
         state.num_accepted = 1
         state.computed = end
 

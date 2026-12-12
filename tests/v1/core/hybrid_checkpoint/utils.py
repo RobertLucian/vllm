@@ -251,10 +251,7 @@ def make_hybrid_scheduler(
             for group in groups
         ]
     kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+        num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=groups
     )
     # The checkpoint features need Model Runner V2, which CPU builds select
     # only when asked to.

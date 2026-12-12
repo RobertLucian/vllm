@@ -189,7 +189,7 @@ class MambaHybridModelState(DefaultModelState):
         )
 
     def apply_mamba_state_gathers(self, gathers: list[MambaStateGather]) -> None:
-        assert self._align_mode and self._mamba_ctx is not None
+        assert self.prefix_caching and self._mamba_ctx is not None
         self._mamba_ctx.run_state_gathers(gathers)
 
     def preprocess_state(

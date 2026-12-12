@@ -77,12 +77,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     always_lazy = False
 
     @classmethod
-    def supports_lookahead_block_hashes(
-        cls, kv_transfer_config: "KVTransferConfig"
-    ) -> bool:
-        return True
-
-    @classmethod
     def supports_spec_frontier_checkpoints(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

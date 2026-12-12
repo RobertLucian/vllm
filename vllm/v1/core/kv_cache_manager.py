@@ -729,6 +729,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
             )
             if (
                 max(full_blocks, num_blocks_to_allocate) + watermark_blocks + claim

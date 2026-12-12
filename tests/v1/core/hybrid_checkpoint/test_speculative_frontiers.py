@@ -181,11 +181,13 @@ def test_stop_inside_accepted_drafts(async_scheduling: bool, stop: str):
     assert manager.frontiers.num_published == 3, manager.speculative.declined
 
 
-def test_more_stop_token_ids_than_the_device_holds():
+def test_more_stop_token_ids_than_the_device_holds(monkeypatch):
     """With more stop token ids than the device mirrors, a stop id is not cut
     on the device: inside the accepted drafts, or as a step's last token with
     the next step in flight, which then runs past it. Either way the frontier
     is declined, never published wrong."""
+    # Request validation admits that many only when the operator raises it.
+    monkeypatch.setenv("VLLM_MAX_STOP_TOKEN_IDS", str(MAX_MIRRORED_STOP_TOKEN_IDS + 1))
     engine = make_engine(accept=lambda request_id, start: DRAFTS)
     stop_token_ids = list(range(STOP, STOP + MAX_MIRRORED_STOP_TOKEN_IDS + 1))
     # Eight stop positions cover two whole verify steps of 1 + DRAFTS tokens.
