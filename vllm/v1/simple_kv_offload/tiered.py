@@ -570,9 +570,12 @@ class _Plan:
     state: tuple[BlockHash, int] | None = None
     # Where the request would resume from the GPU alone.
     gpu_only_tokens: int = 0
-    # Pieces before this index are the attention pages; the point's own
-    # (states, an exact end, the page they end in, windows) follow.
+    # Pieces before this index are the pages, block by block; the point's own
+    # (states, an exact end, the pages they end in, windows) follow.
     num_chain: int = 0
+    # How many of the point's own pieces are the pages a point inside a block
+    # ends in (one per page group, after its states).
+    num_page_tails: int = 0
 
     @property
     def on_gpu_only(self) -> bool:
@@ -878,6 +881,30 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self._windows_restorable = all(
             self.group_block_sizes[g] == self.block_size for g in self._window_blocks
         )
+        # The page groups: those a cache hit reads every block of, from the
+        # first (attention pages, and whatever else is cached block by block,
+        # like a sparse-attention indexer's keys). A resume point needs each
+        # one's blocks up to it, and a restore loads them all (`_page_chain`).
+        self.page_gids = [
+            self.fa_gidx,
+            *(
+                g
+                for g in self.prefix_cacheable_group_ids
+                if g != self.fa_gidx
+                and g not in self._mamba_gid_set
+                and g not in self._window_blocks
+            ),
+        ]
+        for g in self.page_gids:
+            if self.group_block_sizes[g] != self.fa_block_size:
+                raise ValueError(
+                    f"KV cache group {g} is cached block by block in blocks of "
+                    f"{self.group_block_sizes[g]} tokens, the attention pages in "
+                    f"blocks of {self.fa_block_size}: the tiered connector "
+                    "restores such groups only in blocks of one size"
+                )
+        self._page_gid_set = frozenset(self.page_gids)
+        self._num_page_groups = len(self.page_gids)
         self.units_per_block = self.block_size // self.hash_block_size
         self._state_spacing = ram_state_spacing_blocks * self.block_size
         # Block-boundary states both tiers keep besides the spaced ones: each
@@ -1017,9 +1044,11 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 # Either one model for the whole span or one per group: the
                 # policy sums it over every cacheable group (`group_ids`).
                 cost=self._costs,
-                page_group_id=self.fa_gidx,
+                page_group_ids=self.page_gids,
                 state_group_ids=[
-                    g for g in self.prefix_cacheable_group_ids if g != self.fa_gidx
+                    g
+                    for g in self.prefix_cacheable_group_ids
+                    if g not in self._page_gid_set
                 ],
                 block_size=self.block_size,
                 half_life_s=frequency_half_life_s,
@@ -1237,7 +1266,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     sibling is None
                     or sibling.block_id == block.block_id
                     or sibling.block_id in self._unpinned_stores
-                    or (sibling.ref_cnt and sibling_group != self.fa_gidx)
+                    or (sibling.ref_cnt and sibling_group not in self._page_gid_set)
                     or cpu.get_one_block(key) is not None
                     or not self._restorable(sibling)
                 ):
@@ -1588,36 +1617,41 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
             # only cost a pin and a re-lookup next pass.
             return self._lane_refused("load_slot")
         request_id = request.request_id
-        # The attention pages of the span are its chain, in index order; what
-        # follows it in the plan is one block per group of the point, and the
-        # plan built it in the unit's own group order (a Mamba state's block
-        # often has a *page* hash of its own, so the block cannot say which
-        # group it is serving).
+        # The pages of the span are its chain, block by block and, within a
+        # block, in the page groups' order; what follows it in the plan is one
+        # block per group of the point, and the plan built it in the unit's
+        # own group order (a Mamba state's block often has a *page* hash of
+        # its own, so the block cannot say which group it is serving).
         by_group: list[list[tuple[int, KVCacheBlock]]] = [
             [] for _ in range(len(self.group_block_sizes))
         ]
-        for index, piece in enumerate(plan.pieces[: plan.num_chain]):
+        page_gids = self.page_gids
+        num_page_groups = self._num_page_groups
+        for i, piece in enumerate(plan.pieces[: plan.num_chain]):
             block = piece.block
             if not block.is_null:
-                by_group[get_group_id(block.block_hash)].append((index, block))
+                index, group = divmod(i, num_page_groups)
+                by_group[page_gids[group]].append((index, block))
         if plan.frontier is not None:
             groups = tuple(plan.frontier.groups)
         else:
             groups = tuple(self.mamba_gids)
         tail = plan.pieces[plan.num_chain :]
-        # A point inside a block also carries the page it ends in, on top of
-        # the one block per group: it is the block of token `num_tokens - 1`
-        # in the attention group, the same index the states take in theirs.
-        page_tail = None
-        if len(tail) == len(groups) + 1:
-            page_tail, tail = tail[-1], tail[:-1]
-        if len(tail) != len(groups):
+        # A point inside a block also carries the pages it ends in, on top of
+        # the one block per group: each is the block of token `num_tokens - 1`
+        # in its page group, the same index the states take in theirs.
+        page_tails: list[_Piece] = []
+        if plan.num_page_tails:
+            page_tails = tail[-plan.num_page_tails :]
+            tail = tail[: -plan.num_page_tails]
+        if len(tail) != len(groups) or len(page_tails) not in (0, num_page_groups):
             # Window blocks, or more than one block per group: a pairing this
             # cannot place, so the point keeps the restore path.
             return self._lane_refused("tail_shape")
-        if page_tail is not None and not page_tail.block.is_null:
-            index = (plan.num_tokens - 1) // self.group_block_sizes[self.fa_gidx]
-            by_group[self.fa_gidx].append((index, page_tail.block))
+        for group_id, page_tail in zip(page_gids, page_tails):
+            if not page_tail.block.is_null:
+                index = (plan.num_tokens - 1) // self.group_block_sizes[group_id]
+                by_group[group_id].append((index, page_tail.block))
         for group_id, piece in zip(groups, tail):
             block = piece.block
             if block.is_null:
@@ -1830,7 +1864,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         try:
             if chain is None:
                 chain = self._page_chain(request)
-            end = len(chain) * self.block_size
+            end = len(chain) // self._num_page_groups * self.block_size
             if end <= max(num_computed_tokens, request.shared_prefix_boundary):
                 return None
             key = request.block_hashes[end // self.hash_block_size - 1]
@@ -3026,21 +3060,23 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         return None if block is None else _Piece(block, False)
 
     def _page_chain(self, request: "Request") -> list[_Piece]:
-        """The full-attention pages of `request` either tier holds, from the
-        first, short of its last token."""
+        """The pages of `request` either tier holds, from the first, short of
+        its last token: block by block, each page group's (`page_gids`, in
+        that order) while both tiers together hold every group's."""
         per_block, hashes = self.units_per_block, request.block_hashes
+        find, page_gids = self._find, self.page_gids
         chain: list[_Piece] = []
         for i in range(
             min(len(hashes) // per_block, (request.num_tokens - 1) // self.block_size)
         ):
-            piece = self._find(
-                make_block_hash_with_group_id(
-                    hashes[(i + 1) * per_block - 1], self.fa_gidx
-                )
-            )
-            if piece is None:
-                break
-            chain.append(piece)
+            block_hash = hashes[(i + 1) * per_block - 1]
+            pieces = []
+            for group_id in page_gids:
+                piece = find(make_block_hash_with_group_id(block_hash, group_id))
+                if piece is None:
+                    return chain
+                pieces.append(piece)
+            chain += pieces
         return chain
 
     def _resume_points(
@@ -3065,6 +3101,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         max_length = request.num_tokens - 1
         if chain is None:
             chain = self._page_chain(request)
+        page_gids = self.page_gids
+        num_page_groups = self._num_page_groups
+        chain_blocks = len(chain) // num_page_groups
         checkpoints = self._checkpoints
         frontiers = None if checkpoints is None else checkpoints.frontiers
         hash_fn = None if frontiers is None else frontiers.hash_fn
@@ -3073,7 +3112,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         top = min(
             max_length // unit,
             len(hashes),
-            ((len(chain) + 1) * self.block_size - 1) // unit,
+            ((chain_blocks + 1) * self.block_size - 1) // unit,
         )
         for h in range(top, -1, -1):
             if bound is not None:
@@ -3101,7 +3140,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 break
             num_tokens = h * unit
             k = num_tokens // self.block_size
-            if k > len(chain) or (windows and num_tokens % self.block_size):
+            if k > chain_blocks or (windows and num_tokens % self.block_size):
                 continue
             block_hash = hashes[h - 1]
             states = []
@@ -3111,19 +3150,29 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     break
                 states.append(piece)
             else:
-                pieces = chain[:k] + states
+                num_chain = k * num_page_groups
+                pieces = chain[:num_chain] + states
+                num_page_tails = 0
                 if num_tokens % self.block_size:
-                    page = find(make_block_hash_with_group_id(block_hash, self.fa_gidx))
-                    if page is None:
+                    pages = [
+                        find(make_block_hash_with_group_id(block_hash, group_id))
+                        for group_id in page_gids
+                    ]
+                    if None in pages:
                         continue
-                    pieces.append(page)
+                    pieces += pages
+                    num_page_tails = num_page_groups
                 if windows:
                     window = self._window_pieces(hashes, k)
                     if window is None:
                         continue
                     pieces += window
                 yield _Plan(
-                    num_tokens, pieces, state=(block_hash, num_tokens), num_chain=k
+                    num_tokens,
+                    pieces,
+                    state=(block_hash, num_tokens),
+                    num_chain=num_chain,
+                    num_page_tails=num_page_tails,
                 )
 
     def _window_pieces(self, hashes: Any, k: int) -> list[_Piece] | None:
@@ -3172,10 +3221,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                 keys = by_suffix.get(tuple(tokens[start:num_tokens]))
                 if keys:
                     candidates.setdefault(num_tokens, []).append((on_gpu, keys))
+        num_page_groups = self._num_page_groups
         for num_tokens in sorted(candidates, reverse=True):
             k = num_tokens // self.block_size
-            if k > len(chain):
+            if k > len(chain) // num_page_groups:
                 continue
+            num_chain = k * num_page_groups
             expected = frontier_key(hash_fn, request, num_tokens, unit)
             for on_gpu, keys in candidates[num_tokens]:
                 if expected not in keys:
@@ -3185,7 +3236,9 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     if not frontiers._still_cached(entry):
                         continue
                     pieces = [_Piece(b, True) for b in entry.blocks.values()]
-                    yield _Plan(num_tokens, chain[:k] + pieces, num_chain=k)
+                    yield _Plan(
+                        num_tokens, chain[:num_chain] + pieces, num_chain=num_chain
+                    )
                     continue
                 ram_unit = self.ram_frontiers.entries[expected]
                 pieces = []
@@ -3196,7 +3249,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     pieces.append(piece)
                 else:
                     yield _Plan(
-                        num_tokens, chain[:k] + pieces, frontier=ram_unit, num_chain=k
+                        num_tokens,
+                        chain[:num_chain] + pieces,
+                        frontier=ram_unit,
+                        num_chain=num_chain,
                     )
 
     def build_connector_meta(
@@ -4411,7 +4467,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
                     group = get_group_id(block.block_hash)
                     num_tokens = block.block_hash_num_tokens
                     if group not in mamba:
-                        if group != self.fa_gidx:
+                        if group not in self._page_gid_set:
                             kind = "other"
                         else:
                             kind = "page_exact_end" if exact else "page"

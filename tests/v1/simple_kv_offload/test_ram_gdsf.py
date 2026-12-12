@@ -76,7 +76,7 @@ class Ram:
         self.policy = RamGreedyDualSizeFrequency(
             self.pool,
             cost=PrefillCosts(total=PrefillCostModel.from_pair(1e-3, 1e-3)),
-            page_group_id=PAGE,
+            page_group_ids=[PAGE],
             state_group_ids=list(STATES),
             block_size=BLOCK,
             half_life_s=HALF_LIFE,

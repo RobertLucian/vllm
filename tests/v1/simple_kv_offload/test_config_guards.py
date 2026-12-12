@@ -16,7 +16,7 @@ def _policy(**kwargs):
     return RamGreedyDualSizeFrequency(
         types.SimpleNamespace(num_gpu_blocks=100),
         cost=None,
-        page_group_id=0,
+        page_group_ids=[0],
         state_group_ids=[1],
         block_size=64,
         half_life_s=600.0,

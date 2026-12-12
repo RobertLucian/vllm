@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A hybrid scheduler (an attention group, prefix-caching Mamba groups and an
-indexer ring) and a step driver for CPU tests of hybrid state checkpoints."""
+"""A hybrid scheduler (an attention group, prefix-caching Mamba groups, an
+indexer ring and, on request, an indexer's compressed keys) and a step driver
+for CPU tests of hybrid state checkpoints."""
 
 from typing import Any, Literal
 
@@ -38,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -99,9 +101,13 @@ def tiered_cpu_connector(
     copy_ahead_blocks: int = 0,
     prefill_cost_polynomial: dict[str, list[float]] | None = None,
     chat_pool_fraction: float | None = None,
+    spill: str = "walk",
+    restore_chunk_blocks: int = 0,
 ) -> KVTransferConfig:
     """The tiered connector: a RAM pool of `num_cpu_blocks` that extends VRAM,
-    restoring into the GPU prefix cache before each lookup."""
+    restoring into the GPU prefix cache before each lookup. `spill`: copy a
+    block ahead of its eviction ("walk") or in the step that reuses it
+    ("inline"). `restore_chunk_blocks`: 0 restores whole."""
     return KVTransferConfig(
         kv_connector="TieredCPUOffloadConnector",
         kv_role="kv_both",
@@ -118,8 +124,8 @@ def tiered_cpu_connector(
             "copy_ahead_blocks": copy_ahead_blocks,
             # This harness models neither DMA time nor production's Mamba
             # retention: chunked restores are tested on CUDA
-            # (tests/v1/hybrid_gpu).
-            "restore_chunk_blocks": 0,
+            # (tests/v1/hybrid_gpu), here only what a chunk may split.
+            "restore_chunk_blocks": restore_chunk_blocks,
             # Its dense Mamba retention keeps every chunk's state, so rungs
             # would only shift its sessions' points; tested on CUDA too.
             "ram_ladder_blocks": 0,
@@ -133,6 +139,7 @@ def tiered_cpu_connector(
                 if chat_pool_fraction is None
                 else {"chat_pool_fraction": chat_pool_fraction}
             ),
+            **({} if spill == "walk" else {"spill": spill}),
         },
     )
 
@@ -154,11 +161,15 @@ def make_hybrid_scheduler(
     kv_events_config: KVEventsConfig | None = None,
     max_num_inflight_kv_loads: int | None = None,
     policy: str = "fcfs",
+    num_mamba_groups: int = 2,
+    indexer_keys: bool = False,
     **cache_kwargs: Any,
 ) -> Scheduler:
     """`cache_kwargs` are CacheConfig fields; `ring` 0 builds no ring.
     `num_speculative_blocks`: the Mamba groups' state columns per draft
-    position."""
+    position. `indexer_keys`: a second group cached block by block, as a
+    sparse-attention indexer's compressed keys are (one row per four tokens,
+    a page of another size than the attention group's)."""
     vllm_config = VllmConfig(
         kv_transfer_config=kv_transfer_config,
         kv_events_config=kv_events_config,
@@ -215,9 +226,24 @@ def make_hybrid_scheduler(
                     num_speculative_blocks=num_speculative_blocks,
                 ),
             )
-            for i in range(2)
+            for i in range(num_mamba_groups)
         ),
     ]
+    if indexer_keys:
+        groups.append(
+            new_kv_cache_group(
+                ["indexer_keys"],
+                FullAttentionManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=8,
+                        dtype=torch.float32,
+                        tokens_per_state=4,
+                    )
+                ),
+            )
+        )
     if ring:
         groups.append(
             new_kv_cache_group(

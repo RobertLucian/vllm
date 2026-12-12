@@ -212,7 +212,7 @@ class RamGreedyDualSizeFrequency:
         pool: BlockPool,
         *,
         cost: PrefillCosts,
-        page_group_id: int,
+        page_group_ids: list[int],
         state_group_ids: list[int],
         block_size: int,
         half_life_s: float,
@@ -229,9 +229,12 @@ class RamGreedyDualSizeFrequency:
         self.pool = pool
         self.cost = cost
         self.now = now
-        self.page_group_id = page_group_id
+        # Groups cached block by block (attention pages and the like): a
+        # resume needs each one's blocks from the first. The others hold one
+        # block per point.
+        self.page_group_ids = frozenset(page_group_ids)
         self.state_group_ids = state_group_ids
-        self.group_ids = [page_group_id, *state_group_ids]
+        self.group_ids = [*page_group_ids, *state_group_ids]
         self.block_size = block_size
         self.half_life_s = half_life_s
         # A session idle for this many times its longer turn gap (at least
@@ -662,7 +665,7 @@ class RamGreedyDualSizeFrequency:
         on_gpu = self.on_gpu
         key = session.key
         block_size = self.block_size
-        page_group_id = self.page_group_id
+        page_group_ids = self.page_group_ids
         reach = shared = previous = 0
         broken = False
         walk = _Walk()
@@ -687,7 +690,7 @@ class RamGreedyDualSizeFrequency:
                     blocks = [b for b in blocks if b.block_id not in gone]
                 if exclusive:
                     ram.extend(blocks)
-                    if group_id == page_group_id:
+                    if group_id in page_group_ids:
                         walk.ram_pages += len(blocks)
                     else:
                         ram_states.extend(blocks)
@@ -695,11 +698,11 @@ class RamGreedyDualSizeFrequency:
                 gpu_only = not blocks and on_gpu(grouped)
                 if blocks or gpu_only:
                     held += 1
-                    states += group_id != page_group_id
+                    states += group_id not in page_group_ids
                     if gpu_only:
                         any_on_gpu_only = True
-                        page_on_gpu_only |= group_id == page_group_id
-                elif group_id == page_group_id and not position % block_size:
+                        page_on_gpu_only |= group_id in page_group_ids
+                elif group_id in page_group_ids and not position % block_size:
                     # The chain has a hole: nothing past it resumes.
                     broken = True
                 else:
