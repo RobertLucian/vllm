@@ -2852,6 +2852,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 and not blocks[idx].is_null
                 and blocks[idx].block_hash is None
                 and num_hashed_tokens >= (idx + 1) * self.block_size
+                and not self._boundary_state_published(request, idx)
             ):
                 self.block_pool.cache_full_blocks(
                     request=request,
@@ -2866,6 +2867,21 @@ class MambaManager(SingleTypeKVCacheManager):
                 self._notify_state_cached(request, blocks[idx])
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
+
+    def _boundary_state_published(self, request: Request, idx: int) -> bool:
+        """Whether the checkpoint manager already cached the state at the end
+        of block `idx` (`_publish_decode_boundary`): that copy is the
+        request's tip, and the held block is not cached beside it."""
+        if self.state_cached_listener is None:
+            return False
+        key = request.block_hashes[
+            (idx + 1) * self.block_size // self.block_pool.hash_block_size - 1
+        ]
+        cached = self.block_pool.get_cached_block(key, [self.kv_cache_group_id])
+        if cached is None:
+            return False
+        self._record_tip(request.request_id, cached[0])
+        return True
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:

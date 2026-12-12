@@ -189,6 +189,7 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
     assert set(defs) == {
         SAVE_OUTCOMES,
         LAZY_SPILL,
+        MetricName.STORE_ACK_PASSES,
         LOAD_BLOCKS,
         USED_BLOCKS,
         PENDING_STORE_BLOCKS,
@@ -199,6 +200,7 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
     assert {m.kwargs["name"] for m in defs.values()} == {
         SAVE_OUTCOMES,
         LAZY_SPILL,
+        MetricName.STORE_ACK_PASSES,
         LOAD_BLOCKS,
         USED_BLOCKS,
         PENDING_STORE_BLOCKS,

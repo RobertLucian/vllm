@@ -732,7 +732,7 @@ class Scheduler(SchedulerInterface):
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         if start >= prefill_end:
             return num_new_tokens
-        checkpoints = self.mamba_checkpoints
+        checkpoints = getattr(self, "mamba_checkpoints", None)
         if checkpoints is not None and checkpoints.catching_up(
             request.request_id, start
         ):
@@ -2055,10 +2055,13 @@ class Scheduler(SchedulerInterface):
                         # after it may still be admitted.
                         skip_request(request_queue)
                         continue
-                    if step_past("held_allocation", holds_room=True):
-                        # The guard holds the head's new blocks and the connector
-                        # does not object to passing it: the requests behind it
-                        # may still be admitted, while the head is not starving.
+                    if kv_cache_manager.block_pool.spill_guard is not None and (
+                        step_past("held_allocation", holds_room=True)
+                    ):
+                        # A lazily filled tier's guard watches the pool and the
+                        # connector does not object to passing the head: the
+                        # requests behind it may still be admitted, while the
+                        # head is not starving. Without a guard the pass ends.
                         skip_request(request_queue)
                         continue
                     stopped_on_kv = True
