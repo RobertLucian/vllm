@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
+from vllm.v1.metrics.iteration_workload import ScheduledWorkload
 
 if TYPE_CHECKING:
     import numpy as np
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
         AuxOutputConnectorMetadata,
     )
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
+    from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumScheduled
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
+    KVChecksumScheduled = object
     KVConnectorMetadata = object
     KVCacheBlockCopy = object
     LoRARequest = object
@@ -192,7 +196,7 @@ class CachedRequestData:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class IterationDetails:
     """Scheduled prefill/decode request and input counts."""
 
@@ -202,6 +206,8 @@ class IterationDetails:
     num_decode_tokens: int = 0
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
+    # Only with --enable-logging-iteration-details.
+    scheduled_workload: ScheduledWorkload | None = None
 
     # Temporary aliases for existing EngineCore and worker profiler consumers.
     @property
@@ -221,7 +227,7 @@ class IterationDetails:
         return self.num_decode_tokens
 
 
-@dataclass
+@dataclass(slots=True)
 class KVConnectorBlockState:
     """Scheduler-local block state offered to a producer-side KV connector."""
 
@@ -229,7 +235,7 @@ class KVConnectorBlockState:
     req_ids: set[str]
     # Resolve on access to avoid copying tables the connector never reads.
     resolve_block_ids: Callable[[str], tuple[list[int], ...]]
-    # Exact Mamba "align" boundary-state hand-offs.
+    # Exact Mamba boundary-state hand-offs.
     boundary_state_offloads: dict[str, list[tuple[int, int, int]]]
 
     def get_block_ids(self, req_id: str) -> tuple[list[int], ...] | None:
@@ -298,15 +304,19 @@ class SchedulerOutput:
     # need to perform grammar bitmask computation.
     pending_structured_output_tokens: bool = False
 
-    # Used for adjusting acceptance rate calculation.
-    num_invalid_spec_tokens: dict[str, int] | None = None
-
     # KV Cache Connector metadata.
     kv_connector_metadata: KVConnectorMetadata | None = None
 
     # Whether any scheduled request consumes KV that the connector loads
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
+
+    # Whether async KV loads or sends are in flight, so workers should poll
+    # the connector for finished transfers between steps.
+    has_pending_kv_transfers: bool = False
+
+    # KV blocks the workers checksum this step, when KV checksums are enabled.
+    kv_checksum_scheduled: KVChecksumScheduled | None = None
 
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
@@ -325,9 +335,17 @@ class SchedulerOutput:
     # before any other block operation of the step (speculative decoding with
     # `mamba_frontier_checkpoint`).
     mamba_state_gathers: list[MambaStateGather] | None = None
+    # Explicit per-Mamba-group prefill checkpoint exports:
+    # group_id -> {req_id: (query_offset, block_id)}.
+    # None when no request exports a prefill checkpoint in this step.
+    mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
+
+    # KV checksums of producer requests finished since the last step, for
+    # connectors that send them in their own messages. Scheduler-local.
+    kv_checksums_to_send: dict[str, bytes] | None = None
 
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
@@ -337,6 +355,11 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # Publish these events once this step's worker output is processed, even
+    # when the step schedules no tokens but frees encoder cache entries.
+    encoder_cache_events: "list[ECCacheEvent] | None" = None
+    encoder_cache_epoch: int = 0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
@@ -351,8 +374,14 @@ class SchedulerOutput:
             free_encoder_mm_hashes=[],
         )
 
+    def shares_requests_with(self, other: "SchedulerOutput") -> bool:
+        """Whether any request is scheduled in both this step and `other`."""
+        return not self.num_scheduled_tokens.keys().isdisjoint(
+            other.num_scheduled_tokens
+        )
 
-@dataclass
+
+@dataclass(slots=True)
 class GrammarOutput:
     # ids of structured output requests.
     structured_output_request_ids: list[str]

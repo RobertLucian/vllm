@@ -69,20 +69,6 @@ _DISK_ONLY_KEYS = (
 )
 
 
-def _find_simple_cpu_offload_connector(
-    connector: KVConnectorBase_V1,
-) -> "SimpleCPUOffloadConnector | None":
-    if isinstance(connector, SimpleCPUOffloadConnector):
-        return connector
-    child_connectors = getattr(connector, "_connectors", None)
-    if child_connectors:
-        for child in child_connectors:
-            found = _find_simple_cpu_offload_connector(child)
-            if found is not None:
-                return found
-    return None
-
-
 class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     """CPU KV cache offloading with custom kernel transfers and BlockPool LRU."""
 
@@ -126,6 +112,24 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a
         # future cache miss, so opt out of the producer-role default.
         return False
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # The CPU pool is a per-process mirror of this engine's own KV cache:
+        # whole blocks are copied byte for byte, GPU -> host on store and
+        # host -> GPU on load, and the pool never outlives the process. The
+        # claim changes which attention path some backends select, so the
+        # operator opts in. The disk backend reads back from a file and is not
+        # claimed.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return (
+            extra_config.get("canonical_kv") is True
+            and extra_config.get("kv_offload_backend", "cpu") == "cpu"
+        )
 
     def __init__(
         self,
@@ -337,6 +341,10 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     # --- Worker-side methods ---
 
+    def shutdown(self) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.shutdown()
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:
             self.worker_handler.register_kv_caches(kv_caches)
@@ -410,10 +418,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is not None:
             return self.worker_handler.build_connector_worker_meta()
         return None
-
-    def shutdown(self) -> None:
-        if self.worker_handler is not None:
-            self.worker_handler.shutdown()
 
     # --- Scheduler-side methods ---
 
