@@ -15,8 +15,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm import SamplingParams
-from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.core.kv_cache_utils import is_mamba_group, make_block_hash_with_group_id
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
@@ -73,19 +76,17 @@ class Probe:
         self.tier = connector.scheduler_manager if connector is not None else None
         self.cpu_pool = self.tier.cpu_block_pool if self.tier is not None else None
         groups = self.scheduler.kv_cache_config.kv_cache_groups
-        self.group_block_sizes = [g.kv_cache_spec.block_size for g in groups]
+        self.group_block_sizes = [g.block_size for g in groups]
         self.full_attention_group_ids = [
             i
             for i, g in enumerate(groups)
-            if isinstance(g.kv_cache_spec, FullAttentionSpec)
+            if g.manager_config.manager_cls is FullAttentionManager
         ]
-        self.mamba_group_ids = [
-            i for i, g in enumerate(groups) if isinstance(g.kv_cache_spec, MambaSpec)
-        ]
+        self.mamba_group_ids = [i for i, g in enumerate(groups) if is_mamba_group(g)]
         self.sliding_window_group_ids = [
             i
             for i, g in enumerate(groups)
-            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
+            if g.manager_config.manager_cls is SlidingWindowManager
         ]
         self.hash_block_size = (
             self.tier.hash_block_size

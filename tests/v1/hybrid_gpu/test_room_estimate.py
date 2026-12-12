@@ -136,8 +136,8 @@ def _resume_alone(llm, probe: Probe, prompt: list[int], params) -> tuple[str, Re
             pending_steps += 1
             for manager in managers:
                 assert request_id not in manager.req_to_blocks, request_id
-                assert request_id not in manager._checkpoints, request_id
-                assert request_id not in manager._unwritten_blocks, request_id
+                assert request_id not in manager._pending_prefill_checkpoints
+                assert request_id not in manager._mid_block_states, request_id
     # Its restore was pending, and checked, at least one step.
     assert pending_steps > 0, request_id
     completion = out.outputs[0]
