@@ -62,9 +62,9 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_block_hash,
     get_group_id,
+    is_mamba_group,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
@@ -154,7 +154,7 @@ class GreedyDualSizeEviction:
         self.hashes_per_block = self.block_size // self.pool.hash_block_size
         groups = coordinator.kv_cache_config.kv_cache_groups
         self.mamba = tuple(
-            i for i, g in enumerate(groups) if isinstance(g.kv_cache_spec, MambaSpec)
+            i for i, g in enumerate(groups) if is_mamba_group(g)
         )
         self.every = tuple(range(len(groups)))
         self.page_groups = tuple(i for i in self.every if i not in self.mamba)

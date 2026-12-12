@@ -35,7 +35,6 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -100,9 +99,8 @@ class FrontierIndex:
         for group_id in rings:
             ring = self.managers[group_id]
             assert isinstance(ring, CircularBufferManager)
-            assert isinstance(ring.kv_cache_spec, CircularBufferSpec)
             ring.takes_frontier_hits = True
-            group_sizes.append(ring.kv_cache_spec.group_size)
+            group_sizes.append(ring.group_size)
         # A frontier inside this many tokens' pool also keeps the ring.
         self.pool_size = math.lcm(1, *group_sizes)
         # Gathers of published states, applied by the next step.

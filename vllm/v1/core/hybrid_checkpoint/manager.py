@@ -44,7 +44,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -81,8 +80,8 @@ def layout_groups(
         elif type(manager) is MambaManager:
             states.append(group_id)
         elif type(manager) is CircularBufferManager:
-            spec = manager.kv_cache_spec
-            assert isinstance(spec, CircularBufferSpec)
+            spec = manager.manager_config.params
+            assert isinstance(spec, CircularBufferManager.Params)
             if spec.resume_catchup is None:
                 raise ValueError(
                     "mamba_frontier_checkpoint needs every indexer ring to "
@@ -121,8 +120,8 @@ def check_frontier_checkpoint_config(
     parallel = vllm_config.parallel_config
     threshold = vllm_config.scheduler_config.long_prefill_token_threshold
     refusal = None
-    if not cache.enable_prefix_caching or cache.mamba_cache_mode != "align":
-        refusal = "prefix caching with mamba_cache_mode 'align'"
+    if not cache.enable_prefix_caching:
+        refusal = "prefix caching"
     elif cache.prefix_cache_retention_interval != 0:
         refusal = "prefix_cache_retention_interval 0"
     elif 0 < threshold < block_size:
@@ -191,6 +190,8 @@ class HybridCheckpointManager:
         eviction_frequency_half_life_s: float | None = None,
         speculative_decoding: bool = False,
     ) -> None:
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
         pages, states, rings = layout_groups(coordinator, speculative_decoding)
         managers = coordinator.single_type_managers
         self.pool = coordinator.block_pool
@@ -201,10 +202,11 @@ class HybridCheckpointManager:
         ]
         self.mamba_groups = frozenset(states)
         decode_rings = [
-            spec.group_size
+            ring.group_size
             for g in rings
-            if isinstance(spec := managers[g].kv_cache_spec, CircularBufferSpec)
-            and spec.resume_catchup == "decode"
+            if isinstance(ring := managers[g], CircularBufferManager)
+            and isinstance(params := ring.manager_config.params, ring.Params)
+            and params.resume_catchup == "decode"
         ]
         # A request resumed inside an open indexer group of this many tokens
         # takes one token per step until the group closes.

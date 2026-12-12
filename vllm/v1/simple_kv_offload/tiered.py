@@ -65,9 +65,10 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_block_hash,
     get_group_id,
+    is_mamba_group,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.simple_kv_offload.manager import (
@@ -854,7 +855,7 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         self.mamba_gids = [
             g
             for g in self.prefix_cacheable_group_ids
-            if isinstance(groups[g].kv_cache_spec, MambaSpec)
+            if is_mamba_group(groups[g])
         ]
         self._mamba_gid_set = set(self.mamba_gids)
         # A restore is sized by the prefill of the whole span it saves: the
@@ -868,9 +869,12 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
         # before its point (its window): a resume restores them too, at block
         # boundaries only (`_window_pieces`).
         self._window_blocks = {
-            g: cdiv(spec.sliding_window - 1, self.block_size)
+            g: cdiv(params.sliding_window - 1, self.block_size)
             for g in self.prefix_cacheable_group_ids
-            if isinstance(spec := groups[g].kv_cache_spec, SlidingWindowSpec)
+            if isinstance(
+                params := groups[g].manager_config.params,
+                SlidingWindowManager.Params,
+            )
         }
         # A window in blocks of another size than the pages' is not restored.
         self._windows_restorable = all(
@@ -3126,13 +3130,10 @@ class TieredCPUOffloadScheduler(SimpleCPUOffloadScheduler):
 
     def _window_pieces(self, hashes: Any, k: int) -> list[_Piece] | None:
         """The sliding-window groups' blocks a cache hit `k` blocks long reads:
-        each group's window before it, and one block past it where the
-        scheduler drops a speculative decoding block from hits. None if
-        neither tier holds one of them."""
-        manager = self._kv_cache_manager
-        past = 1 if manager is not None and manager.use_eagle else 0
+        each group's window before it. None if neither tier holds one of
+        them."""
         per_block = self.units_per_block
-        last = min(k + past, len(hashes) // per_block)
+        last = min(k, len(hashes) // per_block)
         pieces = []
         for group_id, window in self._window_blocks.items():
             for i in range(max(0, k - window), last):
